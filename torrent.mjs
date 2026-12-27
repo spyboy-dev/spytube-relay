@@ -14,8 +14,14 @@ const TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
   'udp://open.stealth.si:80/announce',
   'udp://tracker.torrent.eu.org:451/announce',
+  'udp://tracker.openbittorrent.com:6969/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://tracker.dler.org:6969/announce',
   'https://tracker.tamersunion.org:443/announce',
   'http://tracker.openbittorrent.com:80/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'http://tracker.dler.org:6969/announce',
 ];
 let client = null;
 const torrents = new Map(); // hash -> {torrent, file, last}
@@ -30,6 +36,9 @@ const HTTP_TRACKERS = [
   'http://tracker.internetwarriors.net:1337/announce',
   'http://open.tracker.cl:1337/announce',
   'http://tracker.tryhackx.org:6969/announce',
+  'http://tracker.openbittorrent.com:80/announce',
+  'http://tracker.dler.org:6969/announce',
+  'https://tracker.tamersunion.org:443/announce',
 ];
 async function torrentPeers(hash) {
   const enc = [...Buffer.from(hash, 'hex')].map(b => '%' + b.toString(16).padStart(2, '0')).join('');
@@ -52,7 +61,9 @@ async function torrentPeers(hash) {
 
 async function getTorrent(hash, dn) {
   const hit = torrents.get(hash);
-  if (hit) { hit.last = Date.now(); return hit; }
+  // Concurrent range requests (MSE parallelism) must share one join;
+  // returning the half-built entry crashed on entry.file.length.
+  if (hit) { hit.last = Date.now(); return hit.promise; }
   const magnet = `magnet:?xt=urn:btih:${hash}` +
     (dn ? `&dn=${encodeURIComponent(dn)}` : '') +
     TRACKERS.map(t => `&tr=${encodeURIComponent(t)}`).join('');
@@ -62,10 +73,11 @@ async function getTorrent(hash, dn) {
   torrentPeers(hash).then(peers => {
     for (const peer of peers) { try { torrent.addPeer(peer); } catch (_) {} }
   }).catch(() => {});
-  const entry = { torrent, file: null, last: Date.now() };
+  const entry = { torrent, file: null, last: Date.now(), promise: null };
   torrents.set(hash, entry);
+  entry.promise = (async () => {
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('torrent metadata timeout')), 55000);
+    const timer = setTimeout(() => reject(new Error('torrent metadata timeout')), 90000);
     torrent.once('metadata', () => { clearTimeout(timer); resolve(); });
     torrent.once('error', (e) => { clearTimeout(timer); reject(e); });
   }).catch((e) => {
@@ -76,7 +88,40 @@ async function getTorrent(hash, dn) {
   const videos = torrent.files.filter(f => /\.(mkv|mp4|m4v|webm|avi)$/i.test(f.name));
   entry.file = videos.sort((a, b) => b.length - a.length)[0] || torrent.files[0];
   for (const f of torrent.files) { if (f !== entry.file) f.deselect(); }
+  // Header + tail pieces gate MSE start (MP4 moov / MKV SeekHead).
+  try {
+    const n = torrent.pieces ? torrent.pieces.length : 0;
+    if (n) { torrent.critical(0, Math.min(8, n - 1)); torrent.critical(Math.max(0, n - 4), n - 1); }
+  } catch (_) {}
   return entry;
+  })();
+  return entry.promise;
+}
+
+// Warm/status: frontend polls this while the swarm joins so the exact
+// tap shows progress instead of dying on the 45s MSE timeout (metadata
+// alone can take longer; the old flow timed out then fell to WebRTC
+// with no peers and reported unavailable).
+export async function handleTorrentStatus(req, res, url) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  const hash = (url.searchParams.get('hash') || '').toLowerCase();
+  if (!/^[a-f0-9]{40}$/.test(hash)) {
+    res.writeHead(400, { ...CORS, 'Content-Type': 'application/json' });
+    return res.end('{"error":"bad hash"}');
+  }
+  const p = getTorrent(hash, url.searchParams.get('dn') || '');
+  p.catch(() => {});
+  const entry = torrents.get(hash);
+  const t = entry && entry.torrent;
+  const ready = !!(entry && entry.file);
+  res.writeHead(200, { ...CORS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  return res.end(JSON.stringify({
+    ready,
+    peers: t ? t.numPeers : 0,
+    progress: t ? Number((t.progress || 0).toFixed(4)) : 0,
+    file: ready ? entry.file.name : null,
+    length: ready ? entry.file.length : 0,
+  }));
 }
 
 // Idle cleanup: free swarm + disk after 3 minutes unused.
