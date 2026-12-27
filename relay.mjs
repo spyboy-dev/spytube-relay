@@ -20,8 +20,11 @@ http.createServer(async (req, res) => {
       if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
     }
     res.end();
-  } catch (_) {
-    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end('{"error":"relay failed"}');
+  } catch (e) {
+    console.error('relay error', e && e.stack || e);
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ error: 'relay failed', detail: String(e && e.message || e).slice(0, 120) }));
+    } else { try { res.destroy(); } catch (_) {} }
   }
 }).listen(port, () => console.log('spytube external relay on', port));
