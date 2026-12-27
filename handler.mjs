@@ -34,6 +34,7 @@ const ALLOW_MEDIA_HOST=/\.workers\.dev$/i;
 const LANDING_HOST=/^(?:[^.]+\.)?(?:hubcloud\.[a-z]+|hubdrive\.[a-z]+|hubcdn\.[a-z]+|greenmotors\.[a-z]+|gamerxyt\.com)$/i;
 const landingCache=new Map(); // landing -> {cands,exp}
 const landingWin=new Map(); // landing -> {url,exp} mirror that served bytes
+const landingFail=new Map(); // landing -> {detail,exp} recent all-mirrors-dead
 function rot13(x){return x.replace(/[a-zA-Z]/g,c=>{const b=c<='Z'?65:97;return String.fromCharCode(b+(c.charCodeAt(0)-b+13)%26);});}
 function b64d(x){return atob(x.replace(/-/g,'+').replace(/_/g,'/'));}
 function decodeGreen(token){try{const j=JSON.parse(b64d(rot13(b64d(b64d(token)))));return j.o?b64d(j.o):null;}catch(_){return null;}}
@@ -211,10 +212,267 @@ async function gzipResponse(text, headers) {
   } catch (_) { return null; }
 }
 
+// MovieBox fresh extraction on THIS egress (2026-12-27). The signed
+// hakunaymatata CDN URL minted by the VM extractor 429s every
+// datacenter route it is replayed from (VM, Cloudflare edge x3,
+// Render: all verified 429, header matrix irrelevant, mzfi referer
+// 426). The sign/rate bucket is bound to the extracting egress, so
+// the relay re-runs the h5 play-v2 extraction itself and proxies the
+// exact language/height file from the same egress that minted it.
+// Residential visitors still play direct; this is the exact-tap
+// retry for datacenter browsers only.
+const MB_BASE='https://h5-api.aoneroom.com/wefeed-h5api-bff';
+const MB_HOST='moviebox.ph';
+const MB_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+let mbToken=null, mbTokenAt=0, mbPlaySession=null;
+const mbRowCache=new Map(); // key -> {rows,exp}
+function mbHeaders(referer,token){
+  const h={'User-Agent':MB_UA,'Referer':referer,'Origin':'https://moviebox.ph','X-Client-Info':'{"timezone":"Asia/Kolkata"}','X-Request-Lang':'en','Accept':'application/json'};
+  if(token)h['Authorization']='Bearer '+token;
+  return h;
+}
+async function mbHome(){
+  const res=await fetch(`${MB_BASE}/home?host=${MB_HOST}`,{headers:mbHeaders('https://moviebox.ph/',null),signal:AbortSignal.timeout(12000)});
+  let token=null;
+  try{token=JSON.parse(res.headers.get('x-user')).token;}catch(_){}
+  try{await res.text();}catch(_){}
+  if(token){mbToken=token;mbTokenAt=Date.now();}
+  return token;
+}
+async function mbEnsureToken(force){
+  if(!force&&mbToken&&Date.now()-mbTokenAt<30*60*1000)return mbToken;
+  return mbHome();
+}
+async function mbRequest(method,path,body){
+  let token=await mbEnsureToken(false);
+  if(!token)return null;
+  const mk=(t)=>{const o={method,headers:mbHeaders('https://moviebox.ph/',t),signal:AbortSignal.timeout(12000)};
+    if(method==='POST'){o.headers['Content-Type']='application/json';o.body=body||'{}';}return o;};
+  let res=await fetch(MB_BASE+path,mk(token));
+  const xu=res.headers.get('x-user');
+  if(xu){try{const t=JSON.parse(xu).token;if(t){mbToken=t;mbTokenAt=Date.now();}}catch(_){}}
+  if(!res.ok){
+    token=await mbEnsureToken(true);
+    if(!token)return null;
+    res=await fetch(MB_BASE+path,mk(token));
+    if(!res.ok)return null;
+  }
+  try{return await res.json();}catch(_){return null;}
+}
+function mbNorm(s){return String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'');}
+function mbB64u(buf){
+  const b=new Uint8Array(buf);let out='';
+  for(let i=0;i<b.length;i+=32768)out+=String.fromCharCode(...b.subarray(i,i+32768));
+  return btoa(out).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+}
+function mbUnB64u(str){
+  const t=String(str).replaceAll('-','+').replaceAll('_','/');
+  const bin=atob(t+'='.repeat((4-t.length%4)%4));
+  return Uint8Array.from(bin,c=>c.charCodeAt(0));
+}
+async function mbPlaySessionGet(){
+  if(mbPlaySession&&mbPlaySession.expiresAt*1000>Date.now()+10000)return mbPlaySession;
+  const token=await mbEnsureToken(false);
+  if(!token)return null;
+  const kp=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);
+  const pub=mbB64u(await crypto.subtle.exportKey('raw',kp.publicKey));
+  const res=await fetch(MB_BASE+'/play/crypto/session',{method:'POST',
+    headers:{...mbHeaders('https://moviebox.ph/',token),'Content-Type':'application/json'},
+    body:JSON.stringify({v:1,client_public_key:pub}),signal:AbortSignal.timeout(12000)});
+  const j=await res.json().catch(()=>null);
+  const f=j&&j.crypto;
+  if(!f||f.status!=='ok')return null;
+  const site=f.site||MB_HOST;
+  const salt=mbUnB64u(f.salt);
+  const serverPub=await crypto.subtle.importKey('raw',mbUnB64u(f.server_public_key),{name:'ECDH',namedCurve:'P-256'},false,[]);
+  const shared=await crypto.subtle.deriveBits({name:'ECDH',public:serverPub},kp.privateKey,256);
+  const hkdf=await crypto.subtle.importKey('raw',shared,'HKDF',false,['deriveKey']);
+  const info=(a)=>new TextEncoder().encode(JSON.stringify(a));
+  const aes=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt,info:info(['wefeed-play',1,f.kid,site])},hkdf,{name:'AES-GCM',length:256},false,['decrypt']);
+  const signKey=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt,info:info(['wefeed-play-sign',1,f.kid,site])},hkdf,{name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
+  mbPlaySession={kid:f.kid,site,aes,signKey,expiresAt:Number(f.expires_at)||0};
+  return mbPlaySession;
+}
+function mbCanon(url,kid,reqId,ts){
+  const enc=new TextEncoder();
+  const u32=(n)=>{const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,n,false);return b;};
+  const bf=(v)=>{const t=enc.encode(String(v));const o=new Uint8Array(4+t.length);o.set(u32(t.length));o.set(t,4);return o;};
+  const pairs=[...url.searchParams.entries()].sort((a,b)=>(a[0]<b[0]?-1:1));
+  const parts=[enc.encode('wefeed-play-sign-v1'),u32(pairs.length),...pairs.flatMap(([k,v])=>[bf(k),bf(v)]),bf(kid),bf(reqId),bf('1'),bf(ts)];
+  const o=new Uint8Array(parts.reduce((n,x)=>n+x.length,0));
+  let c=0;for(const x of parts){o.set(x,c);c+=x.length;}
+  return o;
+}
+const MB_FINGERPRINT=()=>mbB64u(new TextEncoder().encode(JSON.stringify({
+  v:1,
+  d:{c:['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',true],g:['Google Inc. (NVIDIA)','ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'],h:8,m:8,s:[1920,1080],t:'Asia/Kolkata',l:['en-IN','en'],a:{b:[['Chromium','148'],['Google Chrome','148'],['Not.A/Brand','99']],m:false,p:'Windows',a:'x86',t:'64',o:'',pv:'15.0.0'},p:'Win32',w:false},
+  url:'https://moviebox.ph/spa/videoPlayPage/movies/x',pId:'',
+})));
+async function mbPlayV2(sub,season,episode){
+  const sess=await mbPlaySessionGet();
+  const token=await mbEnsureToken(false);
+  if(!sess||!token)return null;
+  const url=new URL(MB_BASE+'/subject/play/v2');
+  url.search=new URLSearchParams({subjectId:sub.id,se:season,ep:episode,detailPath:sub.detailPath,host:MB_HOST}).toString();
+  const reqId=mbB64u(crypto.getRandomValues(new Uint8Array(16)));
+  const ts=String(Math.floor(Date.now()/1000));
+  const sig=mbB64u(await crypto.subtle.sign('HMAC',sess.signKey,mbCanon(url,sess.kid,reqId,ts)));
+  const referer=`https://moviebox.ph/spa/videoPlayPage/movies/${sub.detailPath}?id=${sub.id}&type=/movie/detail&detailSe=${season}&detailEp=${episode}&lang=en`;
+  const res=await fetch(url,{headers:{...mbHeaders(referer,token),'X-Play-Key-Id':sess.kid,'X-Play-Request-Id':reqId,'X-Play-Sign-Version':'1','X-Play-Timestamp':ts,'X-Play-Signature':sig,'X-Play-Fingerprint':MB_FINGERPRINT()},signal:AbortSignal.timeout(12000)});
+  const j=await res.json().catch(()=>null);
+  if(!j||j.code!==0||!j.data||!j.data.ciphertext){mbPlaySession=null;return null;}
+  const pt=await crypto.subtle.decrypt(
+    {name:'AES-GCM',iv:mbUnB64u(j.data.iv),additionalData:new TextEncoder().encode(JSON.stringify([1,sess.kid,sess.site,reqId])),tagLength:128},
+    sess.aes,mbUnB64u(j.data.ciphertext));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+function mbResolution(st){
+  const raw=st.resolutions??st.resolution??st.height;
+  const vals=Array.isArray(raw)?raw.map(Number):String(raw==null?'':raw).split(/[\s,\[\]]+/).map(Number);
+  const max=Math.max(...vals.filter(n=>Number.isFinite(n)&&n>0),0);
+  return max||1080;
+}
+async function mbExtractRows({title,year,isTv,season,episode},force){
+  const key=[mbNorm(title),year||'',isTv?1:0,season,episode].join('|');
+  const hit=mbRowCache.get(key);
+  if(!force&&hit&&hit.exp>Date.now())return hit.rows;
+  const base=String(title).replace(/\s*\(\d{4}\)\s*/g,'').trim();
+  const subjects=[];const seen=new Set();
+  for(const q of [title,base,base+' Hindi']){
+    if(!q)continue;
+    const resp=await mbRequest('POST',`/subject/search?host=${MB_HOST}`,JSON.stringify({keyword:q,page:1,perPage:20})).catch(()=>null);
+    const items=resp?.data?.items||resp?.data?.list||[];
+    for(const s of items){
+      const sub={id:String(s.subjectId||''),title:s.title||'',isSeries:Number(s.subjectType)===2,
+        year:(String(s.releaseDate||'').match(/(19|20)\d{2}/)||[null])[0],detailPath:s.detailPath||''};
+      if(sub.id&&sub.detailPath&&!seen.has(sub.id)){seen.add(sub.id);subjects.push(sub);}
+    }
+  }
+  const want=mbNorm(base||title);
+  const matched=subjects
+    .filter(s=>s.isSeries===isTv)
+    .filter(s=>{const t=mbNorm(s.title);return t===want||t===want+'hindi';})
+    .filter(s=>!year||!s.year||String(s.year)===String(year))
+    .sort((a,b)=>(mbNorm(b.title)===want+'hindi')-(mbNorm(a.title)===want+'hindi'))
+    .slice(0,3);
+  const rows=[];
+  for(const sub of matched){
+    const data=await mbPlayV2(sub,isTv?season:0,isTv?episode:0).catch(()=>null);
+    if(!data||!data.hasResource)continue;
+    for(const k of ['streams','hls']){
+      const arr=data[k];
+      if(!Array.isArray(arr))continue;
+      for(const st of arr){
+        const u=st.url||'';
+        if(!u.startsWith('http'))continue;
+        const size=Number(st.size||0);
+        if(size&&size<5*1024*1024)continue;
+        rows.push({url:u,height:mbResolution(st),size,
+          language:/hindi/i.test(sub.title)?'Hindi':'English',
+          isHls:k==='hls'||/\.m3u8(\?|$)/i.test(u)});
+      }
+    }
+    if(rows.length>=8)break;
+  }
+  const dedup=new Map();
+  for(const r of rows)if(!dedup.has(r.url.split('?')[0]))dedup.set(r.url.split('?')[0],r);
+  const out=[...dedup.values()];
+  if(out.length){mbRowCache.set(key,{rows:out,exp:Date.now()+600000});
+    if(mbRowCache.size>100)mbRowCache.delete(mbRowCache.keys().next().value);}
+  return out;
+}
+async function handleMovieBox(request,url){
+  const title=url.searchParams.get('title')||'';
+  const year=url.searchParams.get('year')||'';
+  const isTv=url.searchParams.get('type')==='tv';
+  const season=Number(url.searchParams.get('season')||1)||1;
+  const episode=Number(url.searchParams.get('episode')||1)||1;
+  const lang=(url.searchParams.get('lang')||'Hindi').toLowerCase();
+  const height=Number(url.searchParams.get('height')||0)||0;
+  if(!title)return Response.json({error:'title required'},{status:400,headers:CORS});
+  const pick=(rows)=>rows.filter(r=>r.language.toLowerCase()===lang&&!r.isHls)
+    .sort((a,b)=>Math.abs(a.height-height)-Math.abs(b.height-height))[0]||null;
+  let rows=[];
+  try{rows=await mbExtractRows({title,year,isTv,season,episode},false);}catch(_){}
+  let row=pick(rows);
+  if(url.searchParams.get('probe')==='1'){
+    return Response.json({ok:Boolean(row),rows:rows.map(r=>({height:r.height,language:r.language,size:r.size,isHls:r.isHls,host:(()=>{try{return new URL(r.url).hostname;}catch(_){return '';}})()})),
+      picked:row?{height:row.height,language:row.language,size:row.size,host:new URL(row.url).hostname}:null},
+      {headers:CORS});
+  }
+  if(!row)return Response.json({error:'moviebox exact row not found',detail:`${lang} ${height}p rows=${rows.length}`},{status:502,headers:CORS});
+  // Exact height or honest fail: never serve a different quality
+  // under the tapped row's label.
+  if(height&&row.height!==height)
+    return Response.json({error:'moviebox exact height unavailable',detail:`want ${height} got ${row.height}`},{status:502,headers:CORS});
+  const range=request.headers.get('Range');
+  let lastErr='';
+  for(let attempt=0;attempt<2;attempt++){
+    if(attempt>0){
+      // 429/403 on a fresh mint: new guest session + play session
+      // can land a different CDN shard/rate bucket. Re-extract once.
+      mbToken=null;mbTokenAt=0;mbPlaySession=null;
+      try{rows=await mbExtractRows({title,year,isTv,season,episode},true);}catch(_){}
+      row=pick(rows)||row;
+      if(height&&row.height!==height)break;
+    }
+    try{
+      const ctl=new AbortController();
+      const timer=setTimeout(()=>ctl.abort(),20000);
+      let up;
+      try{
+        up=await fetch(row.url,{headers:{'User-Agent':MB_UA,'Referer':'https://moviebox.ph/','Origin':'https://moviebox.ph','Accept':'*/*',
+          ...(range?{Range:range}:{})},redirect:'follow',signal:ctl.signal});
+      }finally{clearTimeout(timer);}
+      if(!(up.ok||up.status===206)){
+        lastErr='upstream '+up.status+' '+new URL(row.url).hostname;
+        try{up.body&&up.body.cancel();}catch(_){}
+        continue;
+      }
+      const out=new Headers({...CORS,'Cache-Control':'no-store','x-spy-relay':'moviebox-fresh','accept-ranges':'bytes'});
+      for(const k of ['content-type','content-length','content-range'])if(up.headers.get(k))out.set(k,up.headers.get(k));
+      if(request.method==='HEAD'){
+        const cr=up.headers.get('content-range')||'';
+        const total=(cr.match(/\/(\d+)$/)||[])[1]||up.headers.get('content-length');
+        if(total)out.set('content-length',total);
+        try{up.body&&up.body.cancel();}catch(_){}
+        return new Response(null,{status:200,headers:out});
+      }
+      if(range&&up.status===200&&up.body){
+        const total=parseInt(up.headers.get('content-length')||'0');
+        const m=/^bytes=(\d*)-(\d*)$/.exec(range);
+        if(total&&m){
+          let start,end;
+          if(!m[1]&&m[2]){start=Math.max(0,total-Number(m[2]));end=total-1;}
+          else{start=Number(m[1]||0);end=m[2]?Math.min(Number(m[2]),total-1):total-1;}
+          if(start<total&&start<=end){
+            let skip=start,left=end-start+1;
+            const reader=up.body.getReader();
+            const body=new ReadableStream({async pull(c){
+              while(left>0){const{done,value}=await reader.read();if(done){left=0;break;}
+                let v=value;
+                if(skip>0){if(v.byteLength<=skip){skip-=v.byteLength;continue;}v=v.subarray(skip);skip=0;}
+                if(v.byteLength>left)v=v.subarray(0,left);
+                left-=v.byteLength;c.enqueue(v);return;}
+              c.close();try{reader.cancel();}catch(_){}
+            },cancel(){try{reader.cancel();}catch(_){}}});
+            out.set('content-range',`bytes ${start}-${end}/${total}`);
+            out.set('content-length',String(end-start+1));
+            return new Response(body,{status:206,headers:out});
+          }
+        }
+      }
+      return new Response(up.body,{status:up.status,headers:out});
+    }catch(e){lastErr=String(e&&e.message||e).slice(0,80);}
+  }
+  return Response.json({error:'moviebox upstream failed',detail:lastErr},{status:502,headers:CORS});
+}
+
 export async function handleRelay(request) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 4 }, { headers: CORS });
+  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 5 }, { headers: CORS });
+  if (url.pathname === '/moviebox') return handleMovieBox(request, url);
   let target = url.searchParams.get('url');
   const refGiven = url.searchParams.has('ref');
   let ref = url.searchParams.get('ref') || 'https://nxsha.space/';
@@ -380,6 +638,16 @@ export async function handleRelay(request) {
     // Winner pin: MSE header reads are many range requests; every
     // request re-rolling mirrors is what hung 4KHDHub Hindi rows.
     const win = landingWin.get(landing);
+    // Negative cache: when every mirror just quota-403'd on this
+    // ASN, mediabunny's range retries each re-ran the full race +
+    // re-resolve rounds and burned the exact-tap 90s in headers.
+    // Fail fast for 20s so the player falls to the edge route;
+    // mirrors rotate on a ~1min scale, so 20s cannot pin a dead
+    // landing past one rotation.
+    const failHit = landingFail.get(landing);
+    if (!win && failHit && failHit.exp > Date.now()) {
+      return Response.json({ error: 'landing mirrors failed', detail: failHit.detail }, { status: 502, headers: CORS });
+    }
     if (win && win.exp > Date.now()) {
       try { const w = await attemptCand(win.url); up = w.r; target = w.cand; }
       catch (_) { landingWin.delete(landing); }
@@ -394,7 +662,12 @@ export async function handleRelay(request) {
       if (fresh.length) landingCache.set(landing, { cands: fresh, exp: Date.now() + 300000 });
       up = await raceCands(fresh);
     }
-    if (!up) return Response.json({ error: 'landing mirrors failed', detail: upErr || '' }, { status: 502, headers: CORS });
+    if (!up) {
+      landingFail.set(landing, { detail: upErr || '', exp: Date.now() + 20000 });
+      if (landingFail.size > 200) landingFail.delete(landingFail.keys().next().value);
+      return Response.json({ error: 'landing mirrors failed', detail: upErr || '' }, { status: 502, headers: CORS });
+    }
+    landingFail.delete(landing);
     landingWin.set(landing, { url: target, exp: Date.now() + 1200000 });
     if (landingWin.size > 200) landingWin.delete(landingWin.keys().next().value);
   } else {
