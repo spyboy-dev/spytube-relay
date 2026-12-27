@@ -1,9 +1,12 @@
 // Node entry (Render / Railway / Fly / any VPS): node relay.mjs
 import http from 'node:http';
 import { handleRelay } from './handler.mjs';
+import { handleTorrent } from './torrent.mjs';
 const port = Number(process.env.PORT || 8787);
 http.createServer(async (req, res) => {
   try {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/torrent') return await handleTorrent(req, res, u);
     const proto = req.headers['x-forwarded-proto'] || 'http';
     const request = new Request(`${proto}://${req.headers.host || 'localhost'}${req.url}`, {
       method: req.method,
