@@ -20,7 +20,8 @@
 // segments, serving segment N prefetches N+1/N+2, and segments +
 // playlists are cached in memory with in-flight dedupe, so the
 // player mostly hits cache and retries never regenerate upstream.
-const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com|hakunaymatata\.com|googleusercontent\.com|storage\.googleapis\.com|cloudflarestorage\.com|pixeldrain\.dev)$/i;
+const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com|hakunaymatata\.com|googleusercontent\.com|storage\.googleapis\.com|cloudflarestorage\.com|pixeldrain\.dev|fuckingfast\.[a-z]+)$/i;
+const ALLOW_LANDING_FILE=/^(?:gpdl\.)?hubcloud\.[a-z]+$/i;
 // 4KHDHub resolved file hosts are per-file workers.dev subdomains;
 // only allow them for direct media files, never as a general proxy.
 const ALLOW_MEDIA_HOST=/\.workers\.dev$/i;
@@ -36,63 +37,83 @@ function rot13(x){return x.replace(/[a-zA-Z]/g,c=>{const b=c<='Z'?65:97;return S
 function b64d(x){return atob(x.replace(/-/g,'+').replace(/_/g,'/'));}
 function decodeGreen(token){try{const j=JSON.parse(b64d(rot13(b64d(b64d(token)))));return j.o?b64d(j.o):null;}catch(_){return null;}}
 async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(10000)});return r.ok?await r.text():null;}catch(_){return null;}}
-function directFromHtml(html){
-  if(!html)return null;
-  const pats=[/href=["'](https:\/\/[^"']*\.cloudflarestorage\.com[^"']+)["']/i,
-    /href=["'](https:\/\/storage\.googleapis\.com\/[^"']+)["']/i,
-    /href=["'](https:\/\/video-downloads\.googleusercontent\.com\/[^"']+)["']/i,
-    /href=["'](https:\/\/gpdl\.hubcloud\.[^/]+\/[^"']+)["']/i,
-    /href=["'](https:\/\/fuckingfast\.[^/]+\/[^"']+)["']/i,
-    /href=["'](https:\/\/[^"']*\.workers\.dev\/[^"']+)["']/i,
-    /href=["'](https:\/\/[^"']+\.(?:mkv|mp4)(?:\?[^"']*)?)["']/i];
-  for(const re of pats){const m=html.match(re);if(m)return m[1].replace(/&amp;/g,'&');}
+function candidatesFromHtml(html){
+  if(!html)return [];
+  const pats=[/href=["'](https:\/\/[^"']*\.cloudflarestorage\.com[^"']+)["']/gi,
+    /href=["'](https:\/\/storage\.googleapis\.com\/[^"']+)["']/gi,
+    /href=["'](https:\/\/video-downloads\.googleusercontent\.com\/[^"']+)["']/gi,
+    /href=["'](https:\/\/[^"']*\.workers\.dev\/[^"']+)["']/gi,
+    /href=["'](https:\/\/gpdl\.hubcloud\.[^/]+\/[^"']+)["']/gi,
+    /href=["'](https:\/\/fuckingfast\.[^/]+\/[^"']+)["']/gi,
+    /href=["'](https:\/\/[^"']+\.(?:mkv|mp4)(?:\?[^"']*)?)["']/gi];
+  const out=[]; const seen=new Set();
+  const add=u=>{u=String(u||'').replace(/&amp;/g,'&'); if(/^https:\/\//.test(u)&&!seen.has(u)){seen.add(u);out.push(u);}};
+  for(const re of pats){let m; while((m=re.exec(html)))add(m[1]);}
   const px=html.match(/href=["']https:\/\/pixeldrain\.[^/]+\/u\/([A-Za-z0-9_-]+)["']/i);
-  if(px&&px[1]!=='negn6f')return 'https://pixeldrain.dev/api/file/'+px[1];
-  return null;
+  if(px&&px[1]!=='negn6f')add('https://pixeldrain.dev/api/file/'+px[1]);
+  return out;
 }
-async function resolveLanding(landing,ref,depth){
-  depth=depth||0; if(depth>3||!landing)return null;
+function directFromHtml(html){return candidatesFromHtml(html)[0]||null;}
+async function resolveLandingCandidates(landing,ref,depth){
+  depth=depth||0; if(depth>3||!landing)return [];
   let u=landing;
+  try{
   if(/greenmotors/i.test(u)){
     const html=await fetchHtml(u,ref||'https://4khdhub.lol/');
     const t=html&&html.match(/s\(\s*['"]o['"]\s*,\s*['"]([^'"]+)['"]/);
     const dec=t&&decodeGreen(t[1]);
-    if(!dec)return null; u=dec;
-    if(!LANDING_HOST.test(new URL(u).hostname))return u;
+    if(!dec)return []; u=dec;
+    if(!LANDING_HOST.test(new URL(u).hostname))return [u];
   }
   if(/hubcdn/i.test(u)){
     const html=await fetchHtml(u,ref);
+    const out=[];
     const r=html&&html.match(/[?&]r=([A-Za-z0-9+/=_-]+)/);
     if(r){try{const dec=b64d(r[1]);const lm=dec.match(/[?&]link=([^&"'\s]+)/);
-      if(lm)return decodeURIComponent(lm[1]);}catch(_){}}
-    return directFromHtml(html);
+      if(lm)out.push(decodeURIComponent(lm[1]));}catch(_){}}
+    return [...new Set([...out,...candidatesFromHtml(html)])];
   }
-  if(!LANDING_HOST.test(new URL(u).hostname))return u;
+  if(!LANDING_HOST.test(new URL(u).hostname))return [u];
   let html=await fetchHtml(u,/hubdrive/i.test(u)?'https://4khdhub.lol/':'https://greenmotors.cc/');
-  if(!html)return null;
-  const direct=directFromHtml(html); if(direct)return direct;
+  if(!html&&/hubcloud\.pw/i.test(u)){
+    for(const mir of ['hubcloud.ist','hubcloud.club','hubcloud.co','hubcloud.mov']){
+      const mu=u.replace(/hubcloud\.pw/i,mir); html=await fetchHtml(mu,'https://greenmotors.cc/');
+      if(html){u=mu;break;}
+    }
+  }
+  if(!html)return [];
+  // Gamerxyt page carries the real mirror set; hubcloud page links can
+  // be stale/quota-dead. Collect candidates from BOTH pages (gamer
+  // first) so playback can fall to an alternate mirror of the exact
+  // same file instead of dying on the first 403/quota mirror.
+  let gamerCands=[];
   const gamer=html.match(/href=["'](https:\/\/gamerxyt\.com\/hubcloud\.php\?[^"']+)["']/i);
   if(gamer){
     const gh=await fetchHtml(gamer[1].replace(/&amp;/g,'&'),u);
-    const gd=directFromHtml(gh); if(gd)return gd;
+    gamerCands=candidatesFromHtml(gh);
   }
+  const cands=[...new Set([...gamerCands,...candidatesFromHtml(html)])];
+  if(cands.length)return cands;
   const onward=html.match(/href=["'](https:\/\/(?:[^"']*\.)?hubcloud\.[a-z]+\/drive\/(?!admin["'/])[^"']+)["']/i);
-  if(onward)return resolveLanding(onward[1].replace(/&amp;/g,'&'),u,depth+1);
-  return null;
+  if(onward)return resolveLandingCandidates(onward[1].replace(/&amp;/g,'&'),u,depth+1);
+  return [];
+  }catch(_){return [];}
 }
-async function resolveLandingCached(landing,ref,force){
+async function resolveLanding(landing,ref,depth){
+  const c=await resolveLandingCandidates(landing,ref,depth);
+  return c[0]||null;
+}
+async function resolveLandingCandidatesCached(landing,ref,force){
   const hit=landingCache.get(landing);
-  if(!force&&hit&&hit.exp>Date.now())return hit.url;
-  // HubCloud mirrors rotate per resolve and 403 intermittently;
-  // one attempt failing does not mean the row is dead.
-  let url=null;
-  for(let i=0;i<3&&!url;i++){
-    url=await resolveLanding(landing,ref);
-    if(!url&&i<2)await new Promise(r=>setTimeout(r,800*(i+1)));
+  if(!force&&hit&&hit.exp>Date.now())return hit.cands;
+  let cands=[];
+  for(let i=0;i<3&&!cands.length;i++){
+    cands=await resolveLandingCandidates(landing,ref);
+    if(!cands.length&&i<2)await new Promise(r=>setTimeout(r,800*(i+1)));
   }
-  if(url){landingCache.set(landing,{url,exp:Date.now()+1200000});
+  if(cands.length){landingCache.set(landing,{cands,exp:Date.now()+1200000});
     if(landingCache.size>200)landingCache.delete(landingCache.keys().next().value);}
-  return url;
+  return cands;
 }
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -114,7 +135,7 @@ let prefetchActive = 0;
 const prefetchQueue = [];
 
 function upstreamHeaders(host, ref, range) {
-  const h = { 'User-Agent': 'Mozilla/5.0', 'Accept': '*/*' };
+  const h = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': '*/*' };
   // finepulfe rejects the nxsha Referer; every other allowed host
   // either requires it or ignores it.
   if (!/finepulfe\.xyz$/i.test(host) && ref) {
@@ -192,7 +213,7 @@ async function gzipResponse(text, headers) {
 export async function handleRelay(request) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 2 }, { headers: CORS });
+  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 3 }, { headers: CORS });
   let target = url.searchParams.get('url');
   const refGiven = url.searchParams.has('ref');
   let ref = url.searchParams.get('ref') || 'https://nxsha.space/';
@@ -204,12 +225,12 @@ export async function handleRelay(request) {
     return Response.json({ error: 'bad url' }, { status: 400, headers: CORS });
   }
   // Landing row: resolve + proxy from this egress (see LANDING_HOST).
-  let landing = '';
+  let landing = ''; let landingCands = [];
   if (LANDING_HOST.test(host)) {
     landing = target;
-    const direct = await resolveLandingCached(landing, refGiven ? ref : '');
-    if (!direct) return Response.json({ error: 'landing resolve failed' }, { status: 502, headers: CORS });
-    target = direct;
+    landingCands = await resolveLandingCandidatesCached(landing, refGiven ? ref : '');
+    if (!landingCands.length) return Response.json({ error: 'landing resolve failed' }, { status: 502, headers: CORS });
+    target = landingCands[0];
     host = new URL(target).hostname;
     if (!refGiven) ref = 'https://gamerxyt.com/';
   }
@@ -220,7 +241,7 @@ export async function handleRelay(request) {
     if (/hakunaymatata\.com$/i.test(host)) ref = 'https://moviebox.ph/';
     else if (/\.workers\.dev$/i.test(host) && !/alessiorizzo0127/.test(host)) ref = 'https://gamerxyt.com/';
   }
-  if (!ALLOW_HOST.test(host) && !(ALLOW_MEDIA_HOST.test(host) && /\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target))) {
+  if (!landing && !ALLOW_HOST.test(host) && !ALLOW_LANDING_FILE.test(host) && !(ALLOW_MEDIA_HOST.test(host) && /\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target))) {
     return Response.json({ error: 'host not allowed' }, { status: 403, headers: CORS });
   }
   const range = request.headers.get('Range');
@@ -267,24 +288,45 @@ export async function handleRelay(request) {
     }
   }
 
-  const fetchUp = (t) => fetch(t, {
-    method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-    headers: upstreamHeaders(new URL(t).hostname, ref, range),
-    redirect: 'follow',
-    signal: AbortSignal.timeout(60000),
-  });
-  let up;
-  try {
-    up = await fetchUp(target);
-    // Mirror rotated/blocked for this egress: re-resolve the landing
-    // fresh (new mirror) and retry the exact same file once.
-    if (landing && !up.ok) {
-      try { up.body && up.body.cancel(); } catch (_) {}
-      const fresh = await resolveLandingCached(landing, refGiven ? ref : '', true);
-      if (fresh && fresh !== target) { target = fresh; up = await fetchUp(target); }
+  const fetchUp = async (t) => {
+    // Header timeout only: a whole-body AbortSignal.timeout kills
+    // open-ended MSE range streams mid-file (mediabunny bytes=N-).
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 25000);
+    try {
+      return await fetch(t, {
+        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: upstreamHeaders(new URL(t).hostname, ref, range),
+        redirect: 'follow',
+        signal: ctl.signal,
+      });
+    } finally { clearTimeout(timer); }
+  };
+  let up = null; let upErr = null;
+  const tried = new Set();
+  const tryCands = async (cands) => {
+    for (const cand of cands) {
+      if (!cand || tried.has(cand)) continue;
+      tried.add(cand);
+      try {
+        const r = await fetchUp(cand);
+        if (r.ok || r.status === 206) { target = cand; return r; }
+        upErr = 'upstream ' + r.status + ' ' + new URL(cand).hostname;
+        try { r.body && r.body.cancel(); } catch (_) {}
+      } catch (e) { upErr = String(e && e.message || e).slice(0, 80); }
     }
-  } catch (e) {
-    return Response.json({ error: 'upstream fetch failed' }, { status: 502, headers: CORS });
+    return null;
+  };
+  if (landing) {
+    up = await tryCands(landingCands);
+    if (!up) {
+      const fresh = await resolveLandingCandidatesCached(landing, refGiven ? ref : '', true);
+      up = await tryCands(fresh);
+    }
+    if (!up) return Response.json({ error: 'landing mirrors failed', detail: upErr || '' }, { status: 502, headers: CORS });
+  } else {
+    try { up = await fetchUp(target); }
+    catch (e) { return Response.json({ error: 'upstream fetch failed', detail: String(e && e.message || e).slice(0, 80) }, { status: 502, headers: CORS }); }
   }
   const ct = up.headers.get('content-type') || '';
   const out = new Headers({ ...CORS, 'Cache-Control': 'no-store', 'x-spy-relay': 'external-relay' });
@@ -326,6 +368,32 @@ export async function handleRelay(request) {
       return new Response(text, { status: up.status, headers: out });
     }
     return new Response(text, { status: up.status, headers: out });
+  }
+  if (range && up.status === 200 && request.method !== 'HEAD') {
+    // Upstream ignored Range: slice into a true 206 (incl. suffix).
+    const total = parseInt(up.headers.get('content-length') || '0');
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (total && m && up.body) {
+      let start, end;
+      if (!m[1] && m[2]) { start = Math.max(0, total - Number(m[2])); end = total - 1; }
+      else { start = Number(m[1] || 0); end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1; }
+      if (start < total && start <= end) {
+        let skip = start, left = end - start + 1;
+        const reader = up.body.getReader();
+        const body = new ReadableStream({ async pull(ctl) {
+          while (left > 0) { const { done, value } = await reader.read(); if (done) { left = 0; break; }
+            let v = value;
+            if (skip > 0) { if (v.byteLength <= skip) { skip -= v.byteLength; continue; } v = v.subarray(skip); skip = 0; }
+            if (v.byteLength > left) v = v.subarray(0, left);
+            left -= v.byteLength; ctl.enqueue(v); return; }
+          ctl.close(); try { reader.cancel(); } catch (_) {}
+        }, cancel() { try { reader.cancel(); } catch (_) {} } });
+        out.set('content-range', `bytes ${start}-${end}/${total}`);
+        out.set('content-length', String(end - start + 1));
+        out.set('accept-ranges', 'bytes');
+        return new Response(body, { status: 206, headers: out });
+      }
+    }
   }
   return new Response(up.body, { status: up.status, headers: out });
 }
