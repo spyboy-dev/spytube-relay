@@ -36,7 +36,7 @@ const landingCache=new Map(); // landing -> {url,exp}
 function rot13(x){return x.replace(/[a-zA-Z]/g,c=>{const b=c<='Z'?65:97;return String.fromCharCode(b+(c.charCodeAt(0)-b+13)%26);});}
 function b64d(x){return atob(x.replace(/-/g,'+').replace(/_/g,'/'));}
 function decodeGreen(token){try{const j=JSON.parse(b64d(rot13(b64d(b64d(token)))));return j.o?b64d(j.o):null;}catch(_){return null;}}
-async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(10000)});return r.ok?await r.text():null;}catch(_){return null;}}
+async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(20000)});return r.ok?await r.text():null;}catch(_){return null;}}
 function candidatesFromHtml(html){
   if(!html)return [];
   const pats=[/href=["'](https:\/\/[^"']*\.cloudflarestorage\.com[^"']+)["']/gi,
