@@ -20,10 +20,74 @@
 // segments, serving segment N prefetches N+1/N+2, and segments +
 // playlists are cached in memory with in-flight dedupe, so the
 // player mostly hits cache and retries never regenerate upstream.
-const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com|hakunaymatata\.com)$/i;
+const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com|hakunaymatata\.com|googleusercontent\.com|storage\.googleapis\.com|cloudflarestorage\.com|pixeldrain\.dev)$/i;
 // 4KHDHub resolved file hosts are per-file workers.dev subdomains;
 // only allow them for direct media files, never as a general proxy.
 const ALLOW_MEDIA_HOST=/\.workers\.dev$/i;
+// HubCloud-family landing pages: resolve here and proxy the file from
+// the same egress. Resolved direct URLs are IP-bound to whoever
+// resolved them (googleusercontent 404 from any other IP, workers.dev
+// mirrors 403/502 per-ASN and rotate per resolve), so resolve+play
+// must share one egress; the edge resolver + edge play split is what
+// broke 4KHDHub/HDHub4U exact taps.
+const LANDING_HOST=/^(?:[^.]+\.)?(?:hubcloud\.[a-z]+|hubdrive\.[a-z]+|hubcdn\.[a-z]+|greenmotors\.[a-z]+|gamerxyt\.com)$/i;
+const landingCache=new Map(); // landing -> {url,exp}
+function rot13(x){return x.replace(/[a-zA-Z]/g,c=>{const b=c<='Z'?65:97;return String.fromCharCode(b+(c.charCodeAt(0)-b+13)%26);});}
+function b64d(x){return atob(x.replace(/-/g,'+').replace(/_/g,'/'));}
+function decodeGreen(token){try{const j=JSON.parse(b64d(rot13(b64d(b64d(token)))));return j.o?b64d(j.o):null;}catch(_){return null;}}
+async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(10000)});return r.ok?await r.text():null;}catch(_){return null;}}
+function directFromHtml(html){
+  if(!html)return null;
+  const pats=[/href=["'](https:\/\/[^"']*\.cloudflarestorage\.com[^"']+)["']/i,
+    /href=["'](https:\/\/storage\.googleapis\.com\/[^"']+)["']/i,
+    /href=["'](https:\/\/video-downloads\.googleusercontent\.com\/[^"']+)["']/i,
+    /href=["'](https:\/\/gpdl\.hubcloud\.[^/]+\/[^"']+)["']/i,
+    /href=["'](https:\/\/fuckingfast\.[^/]+\/[^"']+)["']/i,
+    /href=["'](https:\/\/[^"']*\.workers\.dev\/[^"']+)["']/i,
+    /href=["'](https:\/\/[^"']+\.(?:mkv|mp4)(?:\?[^"']*)?)["']/i];
+  for(const re of pats){const m=html.match(re);if(m)return m[1].replace(/&amp;/g,'&');}
+  const px=html.match(/href=["']https:\/\/pixeldrain\.[^/]+\/u\/([A-Za-z0-9_-]+)["']/i);
+  if(px&&px[1]!=='negn6f')return 'https://pixeldrain.dev/api/file/'+px[1];
+  return null;
+}
+async function resolveLanding(landing,ref,depth){
+  depth=depth||0; if(depth>3||!landing)return null;
+  let u=landing;
+  if(/greenmotors/i.test(u)){
+    const html=await fetchHtml(u,ref||'https://4khdhub.lol/');
+    const t=html&&html.match(/s\(\s*['"]o['"]\s*,\s*['"]([^'"]+)['"]/);
+    const dec=t&&decodeGreen(t[1]);
+    if(!dec)return null; u=dec;
+    if(!LANDING_HOST.test(new URL(u).hostname))return u;
+  }
+  if(/hubcdn/i.test(u)){
+    const html=await fetchHtml(u,ref);
+    const r=html&&html.match(/[?&]r=([A-Za-z0-9+/=_-]+)/);
+    if(r){try{const dec=b64d(r[1]);const lm=dec.match(/[?&]link=([^&"'\s]+)/);
+      if(lm)return decodeURIComponent(lm[1]);}catch(_){}}
+    return directFromHtml(html);
+  }
+  if(!LANDING_HOST.test(new URL(u).hostname))return u;
+  let html=await fetchHtml(u,/hubdrive/i.test(u)?'https://4khdhub.lol/':'https://greenmotors.cc/');
+  if(!html)return null;
+  const direct=directFromHtml(html); if(direct)return direct;
+  const gamer=html.match(/href=["'](https:\/\/gamerxyt\.com\/hubcloud\.php\?[^"']+)["']/i);
+  if(gamer){
+    const gh=await fetchHtml(gamer[1].replace(/&amp;/g,'&'),u);
+    const gd=directFromHtml(gh); if(gd)return gd;
+  }
+  const onward=html.match(/href=["'](https:\/\/(?:[^"']*\.)?hubcloud\.[a-z]+\/drive\/(?!admin["'/])[^"']+)["']/i);
+  if(onward)return resolveLanding(onward[1].replace(/&amp;/g,'&'),u,depth+1);
+  return null;
+}
+async function resolveLandingCached(landing,ref,force){
+  const hit=landingCache.get(landing);
+  if(!force&&hit&&hit.exp>Date.now())return hit.url;
+  const url=await resolveLanding(landing,ref);
+  if(url){landingCache.set(landing,{url,exp:Date.now()+1200000});
+    if(landingCache.size>200)landingCache.delete(landingCache.keys().next().value);}
+  return url;
+}
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
@@ -122,17 +186,33 @@ async function gzipResponse(text, headers) {
 export async function handleRelay(request) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external' }, { headers: CORS });
-  const target = url.searchParams.get('url');
+  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 2 }, { headers: CORS });
+  let target = url.searchParams.get('url');
+  const refGiven = url.searchParams.has('ref');
   let ref = url.searchParams.get('ref') || 'https://nxsha.space/';
-  // MovieBox CDN and resolved 4K file hosts reject foreign Referer/Origin.
-  try { const h=new URL(target).hostname; if (/hakunaymatata\.com$|\.workers\.dev$/i.test(h) && !/alessiorizzo0127/.test(h)) ref=''; } catch(_){}
   if (!target || !/^https?:\/\//.test(target)) {
     return Response.json({ error: 'bad url' }, { status: 400, headers: CORS });
   }
   let host;
   try { host = new URL(target).hostname; } catch (_) {
     return Response.json({ error: 'bad url' }, { status: 400, headers: CORS });
+  }
+  // Landing row: resolve + proxy from this egress (see LANDING_HOST).
+  let landing = '';
+  if (LANDING_HOST.test(host)) {
+    landing = target;
+    const direct = await resolveLandingCached(landing, refGiven ? ref : '');
+    if (!direct) return Response.json({ error: 'landing resolve failed' }, { status: 502, headers: CORS });
+    target = direct;
+    host = new URL(target).hostname;
+    if (!refGiven) ref = 'https://gamerxyt.com/';
+  }
+  // Default Referer per file host; an explicit ref always wins.
+  // MovieBox CDN wants moviebox.ph, resolved 4K mirrors want gamerxyt;
+  // stripping both (old behaviour) made the relay retry fail too.
+  if (!refGiven && !landing) {
+    if (/hakunaymatata\.com$/i.test(host)) ref = 'https://moviebox.ph/';
+    else if (/\.workers\.dev$/i.test(host) && !/alessiorizzo0127/.test(host)) ref = 'https://gamerxyt.com/';
   }
   if (!ALLOW_HOST.test(host) && !(ALLOW_MEDIA_HOST.test(host) && /\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target))) {
     return Response.json({ error: 'host not allowed' }, { status: 403, headers: CORS });
@@ -142,7 +222,7 @@ export async function handleRelay(request) {
   const px = (u, base) => `${url.origin}/proxy?url=${encodeURIComponent(new URL(u, base).href)}&ref=${encodeURIComponent(ref)}`;
 
   // Segment path: cache + prefetch pipeline (see header note).
-  if (!isPlaylist && request.method !== 'HEAD' && !/\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target)) {
+  if (!landing && !isPlaylist && request.method !== 'HEAD' && !/\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target)) {
     try {
       const next = nextMap.get(target);
       if (next) prefetch(next, ref);
@@ -181,14 +261,22 @@ export async function handleRelay(request) {
     }
   }
 
+  const fetchUp = (t) => fetch(t, {
+    method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+    headers: upstreamHeaders(new URL(t).hostname, ref, range),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(60000),
+  });
   let up;
   try {
-    up = await fetch(target, {
-      method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers: upstreamHeaders(host, ref, range),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(60000),
-    });
+    up = await fetchUp(target);
+    // Mirror rotated/blocked for this egress: re-resolve the landing
+    // fresh (new mirror) and retry the exact same file once.
+    if (landing && !up.ok) {
+      try { up.body && up.body.cancel(); } catch (_) {}
+      const fresh = await resolveLandingCached(landing, refGiven ? ref : '', true);
+      if (fresh && fresh !== target) { target = fresh; up = await fetchUp(target); }
+    }
   } catch (e) {
     return Response.json({ error: 'upstream fetch failed' }, { status: 502, headers: CORS });
   }
