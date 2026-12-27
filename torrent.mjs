@@ -25,6 +25,31 @@ function getClient() {
   return client;
 }
 
+const HTTP_TRACKERS = [
+  'http://tracker.opentrackr.org:1337/announce',
+  'http://tracker.internetwarriors.net:1337/announce',
+  'http://open.tracker.cl:1337/announce',
+  'http://tracker.tryhackx.org:6969/announce',
+];
+async function torrentPeers(hash) {
+  const enc = [...Buffer.from(hash, 'hex')].map(b => '%' + b.toString(16).padStart(2, '0')).join('');
+  const q = 'info_hash=' + enc + '&peer_id=-SP0001-123456789012&port=6881&uploaded=0&downloaded=0&left=1000000&compact=1&event=started&numwant=80';
+  const lists = await Promise.all(HTTP_TRACKERS.map(async (tr) => {
+    try {
+      const r = await fetch(tr + '?' + q, { signal: AbortSignal.timeout(10000) });
+      const buf = Buffer.from(await r.arrayBuffer());
+      const i = buf.indexOf('5:peers'); if (i < 0) return [];
+      const rest = buf.slice(i + 7); const colon = rest.indexOf(58);
+      const len = parseInt(rest.slice(0, colon).toString());
+      const peers = rest.slice(colon + 1, colon + 1 + len); const out = [];
+      for (let k = 0; k + 6 <= peers.length; k += 6)
+        out.push(peers[k] + '.' + peers[k+1] + '.' + peers[k+2] + '.' + peers[k+3] + ':' + peers.readUInt16BE(k + 4));
+      return out;
+    } catch (_) { return []; }
+  }));
+  return [...new Set(lists.flat())];
+}
+
 async function getTorrent(hash, dn) {
   const hit = torrents.get(hash);
   if (hit) { hit.last = Date.now(); return hit; }
@@ -32,6 +57,11 @@ async function getTorrent(hash, dn) {
     (dn ? `&dn=${encodeURIComponent(dn)}` : '') +
     TRACKERS.map(t => `&tr=${encodeURIComponent(t)}`).join('');
   const torrent = getClient().add(magnet, { destroyStoreOnDestroy: true });
+  // HTTP tracker announce + addPeer: UDP trackers/DHT are often
+  // blocked on PaaS egress, HTTP announce still returns peers.
+  torrentPeers(hash).then(peers => {
+    for (const peer of peers) { try { torrent.addPeer(peer); } catch (_) {} }
+  }).catch(() => {});
   const entry = { torrent, file: null, last: Date.now() };
   torrents.set(hash, entry);
   await new Promise((resolve, reject) => {
