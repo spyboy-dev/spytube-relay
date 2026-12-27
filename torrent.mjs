@@ -70,9 +70,18 @@ async function getTorrent(hash, dn) {
   const torrent = getClient().add(magnet, { destroyStoreOnDestroy: true });
   // HTTP tracker announce + addPeer: UDP trackers/DHT are often
   // blocked on PaaS egress, HTTP announce still returns peers.
-  torrentPeers(hash).then(peers => {
+  const announce = () => torrentPeers(hash).then(peers => {
     for (const peer of peers) { try { torrent.addPeer(peer); } catch (_) {} }
   }).catch(() => {});
+  announce();
+  // One announce can return zero peers for a seeded swarm (tracker
+  // flake); re-announce until metadata lands instead of sitting at
+  // 0 peers for the whole metadata window.
+  const reannounce = setInterval(() => {
+    if (torrent.destroyed || torrent.metadata) { clearInterval(reannounce); return; }
+    announce();
+  }, 20000);
+  reannounce.unref?.();
   const entry = { torrent, file: null, last: Date.now(), promise: null };
   torrents.set(hash, entry);
   entry.promise = (async () => {
