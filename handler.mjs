@@ -20,7 +20,10 @@
 // segments, serving segment N prefetches N+1/N+2, and segments +
 // playlists are cached in memory with in-flight dedupe, so the
 // player mostly hits cache and retries never regenerate upstream.
-const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com)$/i;
+const ALLOW_HOST = /(^|\.)(alessiorizzo0127\.workers\.dev|itsnitrox\.tech|finepulfe\.xyz|fastcloudora\.online|shedv455ess\.com|hscow\.com|fcxmb\.com|ibyteimg\.com|tiktokcdn\.com|hakunaymatata\.com)$/i;
+// 4KHDHub resolved file hosts are per-file workers.dev subdomains;
+// only allow them for direct media files, never as a general proxy.
+const ALLOW_MEDIA_HOST=/\.workers\.dev$/i;
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
@@ -121,7 +124,9 @@ export async function handleRelay(request) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external' }, { headers: CORS });
   const target = url.searchParams.get('url');
-  const ref = url.searchParams.get('ref') || 'https://nxsha.space/';
+  let ref = url.searchParams.get('ref') || 'https://nxsha.space/';
+  // MovieBox CDN and resolved 4K file hosts reject foreign Referer/Origin.
+  try { const h=new URL(target).hostname; if (/hakunaymatata\.com$|\.workers\.dev$/i.test(h) && !/alessiorizzo0127/.test(h)) ref=''; } catch(_){}
   if (!target || !/^https?:\/\//.test(target)) {
     return Response.json({ error: 'bad url' }, { status: 400, headers: CORS });
   }
@@ -129,7 +134,7 @@ export async function handleRelay(request) {
   try { host = new URL(target).hostname; } catch (_) {
     return Response.json({ error: 'bad url' }, { status: 400, headers: CORS });
   }
-  if (!ALLOW_HOST.test(host)) {
+  if (!ALLOW_HOST.test(host) && !(ALLOW_MEDIA_HOST.test(host) && /\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target))) {
     return Response.json({ error: 'host not allowed' }, { status: 403, headers: CORS });
   }
   const range = request.headers.get('Range');
@@ -137,7 +142,7 @@ export async function handleRelay(request) {
   const px = (u, base) => `${url.origin}/proxy?url=${encodeURIComponent(new URL(u, base).href)}&ref=${encodeURIComponent(ref)}`;
 
   // Segment path: cache + prefetch pipeline (see header note).
-  if (!isPlaylist && request.method !== 'HEAD') {
+  if (!isPlaylist && request.method !== 'HEAD' && !/\.(mkv|mp4|m4v|webm)(\?|$)/i.test(target)) {
     try {
       const next = nextMap.get(target);
       if (next) prefetch(next, ref);
