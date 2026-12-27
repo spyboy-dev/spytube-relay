@@ -83,7 +83,13 @@ async function resolveLanding(landing,ref,depth){
 async function resolveLandingCached(landing,ref,force){
   const hit=landingCache.get(landing);
   if(!force&&hit&&hit.exp>Date.now())return hit.url;
-  const url=await resolveLanding(landing,ref);
+  // HubCloud mirrors rotate per resolve and 403 intermittently;
+  // one attempt failing does not mean the row is dead.
+  let url=null;
+  for(let i=0;i<3&&!url;i++){
+    url=await resolveLanding(landing,ref);
+    if(!url&&i<2)await new Promise(r=>setTimeout(r,800*(i+1)));
+  }
   if(url){landingCache.set(landing,{url,exp:Date.now()+1200000});
     if(landingCache.size>200)landingCache.delete(landingCache.keys().next().value);}
   return url;
