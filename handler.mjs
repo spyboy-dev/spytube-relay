@@ -32,11 +32,12 @@ const ALLOW_MEDIA_HOST=/\.workers\.dev$/i;
 // must share one egress; the edge resolver + edge play split is what
 // broke 4KHDHub/HDHub4U exact taps.
 const LANDING_HOST=/^(?:[^.]+\.)?(?:hubcloud\.[a-z]+|hubdrive\.[a-z]+|hubcdn\.[a-z]+|greenmotors\.[a-z]+|gamerxyt\.com)$/i;
-const landingCache=new Map(); // landing -> {url,exp}
+const landingCache=new Map(); // landing -> {cands,exp}
+const landingWin=new Map(); // landing -> {url,exp} mirror that served bytes
 function rot13(x){return x.replace(/[a-zA-Z]/g,c=>{const b=c<='Z'?65:97;return String.fromCharCode(b+(c.charCodeAt(0)-b+13)%26);});}
 function b64d(x){return atob(x.replace(/-/g,'+').replace(/_/g,'/'));}
 function decodeGreen(token){try{const j=JSON.parse(b64d(rot13(b64d(b64d(token)))));return j.o?b64d(j.o):null;}catch(_){return null;}}
-async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(20000)});return r.ok?await r.text():null;}catch(_){return null;}}
+async function fetchHtml(u,ref){try{const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36','Referer':ref||'https://4khdhub.lol/'},redirect:'follow',signal:AbortSignal.timeout(12000)});return r.ok?await r.text():null;}catch(_){return null;}}
 function candidatesFromHtml(html){
   if(!html)return [];
   const pats=[/href=["'](https:\/\/[^"']*\.cloudflarestorage\.com[^"']+)["']/gi,
@@ -111,7 +112,7 @@ async function resolveLandingCandidatesCached(landing,ref,force){
     cands=await resolveLandingCandidates(landing,ref);
     if(!cands.length&&i<2)await new Promise(r=>setTimeout(r,800*(i+1)));
   }
-  if(cands.length){landingCache.set(landing,{cands,exp:Date.now()+1200000});
+  if(cands.length){landingCache.set(landing,{cands,exp:Date.now()+300000});
     if(landingCache.size>200)landingCache.delete(landingCache.keys().next().value);}
   return cands;
 }
@@ -213,7 +214,7 @@ async function gzipResponse(text, headers) {
 export async function handleRelay(request) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 3 }, { headers: CORS });
+  if (url.pathname === '/health') return Response.json({ ok: true, relay: 'spytube-external', v: 4 }, { headers: CORS });
   let target = url.searchParams.get('url');
   const refGiven = url.searchParams.has('ref');
   let ref = url.searchParams.get('ref') || 'https://nxsha.space/';
@@ -288,45 +289,130 @@ export async function handleRelay(request) {
     }
   }
 
-  const fetchUp = async (t) => {
+  const fetchUp = async (t, rangeOverride) => {
     // Header timeout only: a whole-body AbortSignal.timeout kills
     // open-ended MSE range streams mid-file (mediabunny bytes=N-).
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 25000);
+    const timer = setTimeout(() => ctl.abort(), 20000);
     try {
       return await fetch(t, {
-        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers: upstreamHeaders(new URL(t).hostname, ref, range),
+        method: 'GET',
+        headers: upstreamHeaders(new URL(t).hostname, ref, rangeOverride !== undefined ? rangeOverride : range),
         redirect: 'follow',
         signal: ctl.signal,
       });
     } finally { clearTimeout(timer); }
   };
+  // A mirror can answer 200/206 with an HTML quota page, a JSON
+  // error, or a zip-wrapped MKV (TBOX). Serving that to MSE is the
+  // "Reading MKV stream headers..." hang. Sniff the first chunk on
+  // header reads (range start 0 / no range) and reject non-media.
+  const rangeStart = (() => { const m = /^bytes=(\d+)-/.exec(range || ''); return m ? Number(m[1]) : 0; })();
+  const sniffMedia = async (r, cand) => {
+    const ct0 = r.headers.get('content-type') || '';
+    if (/text\/html|application\/json/i.test(ct0)) throw new Error('html/json mirror ' + new URL(cand).hostname);
+    if (!r.body || rangeStart > 0) return r;
+    const reader = r.body.getReader();
+    const first = await Promise.race([
+      reader.read(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('mirror first-byte timeout ' + new URL(cand).hostname)), 15000)),
+    ]).catch(e => { try { reader.cancel(); } catch (_) {} throw e; });
+    if (first.done || !first.value || !first.value.byteLength) throw new Error('empty mirror ' + new URL(cand).hostname);
+    const b = first.value;
+    const head = String.fromCharCode(...b.subarray(0, Math.min(64, b.byteLength))).trimStart();
+    const isEbml = b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
+    const isFtyp = b.byteLength > 8 && String.fromCharCode(...b.subarray(4, 8)) === 'ftyp';
+    const isZip = b[0] === 0x50 && b[1] === 0x4b;
+    if (head.startsWith('<') || head.startsWith('{') || isZip || (!isEbml && !isFtyp && /\.(mkv|mp4|m4v|webm)(\?|$)/i.test(cand))) {
+      try { reader.cancel(); } catch (_) {}
+      throw new Error('non-media mirror ' + new URL(cand).hostname);
+    }
+    let sentFirst = false;
+    const body = new ReadableStream({
+      async pull(ctl) {
+        if (!sentFirst) { sentFirst = true; ctl.enqueue(b); return; }
+        const { done, value } = await reader.read();
+        if (done) ctl.close(); else ctl.enqueue(value);
+      },
+      cancel() { try { reader.cancel(); } catch (_) {} },
+    });
+    return new Response(body, { status: r.status, headers: r.headers });
+  };
   let up = null; let upErr = null;
   const tried = new Set();
-  const tryCands = async (cands) => {
-    for (const cand of cands) {
-      if (!cand || tried.has(cand)) continue;
-      tried.add(cand);
-      try {
-        const r = await fetchUp(cand);
-        if (r.ok || r.status === 206) { target = cand; return r; }
-        upErr = 'upstream ' + r.status + ' ' + new URL(cand).hostname;
-        try { r.body && r.body.cancel(); } catch (_) {}
-      } catch (e) { upErr = String(e && e.message || e).slice(0, 80); }
+  const attemptCand = async (cand) => {
+    if (!cand || tried.has(cand)) throw new Error('dup');
+    tried.add(cand);
+    // HEAD probes some mirrors reject; probe with a 1-byte range and
+    // synthesize the HEAD answer from Content-Range total below.
+    const r = await fetchUp(cand, request.method === 'HEAD' ? 'bytes=0-0' : undefined);
+    if (!(r.ok || r.status === 206)) {
+      upErr = 'upstream ' + r.status + ' ' + new URL(cand).hostname;
+      try { r.body && r.body.cancel(); } catch (_) {}
+      throw new Error(upErr);
     }
-    return null;
+    try {
+      const ok = await sniffMedia(r, cand);
+      return { r: ok, cand };
+    } catch (e) {
+      upErr = String(e && e.message || e).slice(0, 80);
+      throw e;
+    }
+  };
+  // Hedged race: start mirrors staggered so a fast R2/google mirror
+  // wins alone, but a hanging/quota mirror no longer serializes the
+  // whole header read (25s per dead mirror was the roulette).
+  const raceCands = async (cands) => {
+    const list = [...new Set(cands)].filter(c => c && !tried.has(c)).slice(0, 6);
+    if (!list.length) return null;
+    const jobs = list.map((cand, i) => (async () => {
+      if (i) await new Promise(res => setTimeout(res, i * 1500));
+      return attemptCand(cand);
+    })());
+    try {
+      const win = await Promise.any(jobs);
+      for (const j of jobs) j.then(w => { if (w.r !== win.r) try { w.r.body && w.r.body.cancel(); } catch (_) {} }).catch(() => {});
+      target = win.cand;
+      return win.r;
+    } catch (_) { return null; }
   };
   if (landing) {
-    up = await tryCands(landingCands);
-    if (!up) {
-      const fresh = await resolveLandingCandidatesCached(landing, refGiven ? ref : '', true);
-      up = await tryCands(fresh);
+    // Winner pin: MSE header reads are many range requests; every
+    // request re-rolling mirrors is what hung 4KHDHub Hindi rows.
+    const win = landingWin.get(landing);
+    if (win && win.exp > Date.now()) {
+      try { const w = await attemptCand(win.url); up = w.r; target = w.cand; }
+      catch (_) { landingWin.delete(landing); }
+    }
+    if (!up) up = await raceCands(landingCands);
+    // Fresh resolves can mint a different mirror; race parallel
+    // re-resolves instead of one serial retry of the same dead set.
+    for (let round = 0; round < 2 && !up; round++) {
+      const sets = await Promise.all([0, 1, 2].map(() =>
+        resolveLandingCandidates(landing, refGiven ? ref : '').catch(() => [])));
+      const fresh = [...new Set(sets.flat())];
+      if (fresh.length) landingCache.set(landing, { cands: fresh, exp: Date.now() + 300000 });
+      up = await raceCands(fresh);
     }
     if (!up) return Response.json({ error: 'landing mirrors failed', detail: upErr || '' }, { status: 502, headers: CORS });
+    landingWin.set(landing, { url: target, exp: Date.now() + 1200000 });
+    if (landingWin.size > 200) landingWin.delete(landingWin.keys().next().value);
   } else {
-    try { up = await fetchUp(target); }
-    catch (e) { return Response.json({ error: 'upstream fetch failed', detail: String(e && e.message || e).slice(0, 80) }, { status: 502, headers: CORS }); }
+    try {
+      const w = await attemptCand(target);
+      up = w.r;
+    } catch (e) {
+      return Response.json({ error: 'upstream fetch failed', detail: upErr || String(e && e.message || e).slice(0, 80) }, { status: 502, headers: CORS });
+    }
+  }
+  if (request.method === 'HEAD') {
+    const out = new Headers({ ...CORS, 'Cache-Control': 'no-store', 'x-spy-relay': 'external-relay', 'accept-ranges': 'bytes' });
+    const cr = up.headers.get('content-range') || '';
+    const total = (cr.match(/\/(\d+)$/) || [])[1] || up.headers.get('content-length');
+    if (total) out.set('content-length', total);
+    out.set('content-type', up.headers.get('content-type') || 'application/octet-stream');
+    try { up.body && up.body.cancel(); } catch (_) {}
+    return new Response(null, { status: 200, headers: out });
   }
   const ct = up.headers.get('content-type') || '';
   const out = new Headers({ ...CORS, 'Cache-Control': 'no-store', 'x-spy-relay': 'external-relay' });
