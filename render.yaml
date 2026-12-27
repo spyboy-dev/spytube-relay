@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: spytube-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node relay.mjs
+    healthCheckPath: /health
