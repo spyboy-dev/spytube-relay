@@ -1,1 +1,14 @@
-{ "name": "spytube-external-relay", "private": true, "type": "module", "scripts": { "start": "node relay.mjs" }, "dependencies": { "webtorrent": "^1.9.7" } }
+{
+  "name": "spytube-relay",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node --max-old-space-size=384 --expose-gc relay.mjs"
+  },
+  "dependencies": {
+    "webtorrent": "1.9.7"
+  }
+}
