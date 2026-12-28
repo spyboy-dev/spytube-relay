@@ -126,8 +126,9 @@ const CORS = {
 
 const PLAYLIST_TTL = 600000;
 const SEG_TTL = 900000;
-const SEG_CACHE_BYTES = 96 * 1024 * 1024;
-const SEG_MAX_BYTES = 8 * 1024 * 1024;
+const SEG_CACHE_BYTES = 32 * 1024 * 1024;
+const SEG_MAX_BYTES = 4 * 1024 * 1024;
+const SEG_FETCH_MAX = 12 * 1024 * 1024; // hard cap: never buffer a whole file as a 'segment'
 const playlistCache = new Map(); // target -> {text, exp}
 const segCache = new Map(); // target -> {buf, ct, exp}
 let segCacheBytes = 0;
@@ -168,6 +169,7 @@ function fetchSegment(target, ref) {
     return Promise.resolve({ buf: hit.buf, ct: hit.ct, status: 200, cached: true });
   }
   if (inflight.has(target)) return inflight.get(target);
+  if (inflight.size >= 8) { const e = new Error('segment busy'); e.code = 'SEG_BUSY'; return Promise.reject(e); }
   const p = (async () => {
     const host = new URL(target).hostname;
     const up = await fetch(target, {
@@ -175,8 +177,30 @@ function fetchSegment(target, ref) {
       redirect: 'follow',
       signal: AbortSignal.timeout(60000),
     });
-    const buf = await up.arrayBuffer();
     const ct = up.headers.get('content-type') || 'video/mp2t';
+    const declared = Number(up.headers.get('content-length') || 0);
+    if (declared > SEG_FETCH_MAX) {
+      try { up.body && up.body.cancel(); } catch (_) {}
+      const e = new Error('segment too big'); e.code = 'SEG_TOO_BIG'; throw e;
+    }
+    // Capped streaming read: abort past the cap instead of buffering
+    // an unbounded body (range-ignoring mirrors returned whole files).
+    const chunks = []; let total = 0;
+    if (up.body) {
+      const reader = up.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > SEG_FETCH_MAX) {
+          try { reader.cancel(); } catch (_) {}
+          const e = new Error('segment too big'); e.code = 'SEG_TOO_BIG'; throw e;
+        }
+        chunks.push(value);
+      }
+    }
+    const buf = new Uint8Array(total);
+    let off = 0; for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
     if (up.ok) cacheSegment(target, buf, ct);
     return { buf, ct, status: up.status };
   })();
@@ -188,10 +212,10 @@ function fetchSegment(target, ref) {
 function prefetch(targets, ref) {
   for (const t of targets) {
     if (!t || segCache.has(t) || inflight.has(t)) continue;
-    if (prefetchQueue.length > 24) return;
+    if (prefetchQueue.length > 8) return;
     prefetchQueue.push([t, ref]);
   }
-  while (prefetchActive < 3 && prefetchQueue.length) {
+  while (prefetchActive < 2 && prefetchQueue.length) {
     const [t, r] = prefetchQueue.shift();
     prefetchActive++;
     fetchSegment(t, r).catch(() => {}).finally(() => {
@@ -528,8 +552,12 @@ export async function handleRelay(request) {
           return new Response(hit.buf.slice(start, end + 1), { status: 206, headers: out });
         }
       }
-    } catch (_) {
-      return Response.json({ error: 'upstream fetch failed' }, { status: 502, headers: CORS });
+    } catch (e) {
+      // Too big / busy: fall through to the streaming proxy below
+      // instead of buffering or failing the tap.
+      if (!e || (e.code !== 'SEG_TOO_BIG' && e.code !== 'SEG_BUSY')) {
+        return Response.json({ error: 'upstream fetch failed' }, { status: 502, headers: CORS });
+      }
     }
   }
 
@@ -712,11 +740,13 @@ export async function handleRelay(request) {
         for (let i = 0; i < segTargets.length; i++) {
           nextMap.set(segTargets[i], segTargets.slice(i + 1, i + 3));
         }
-        if (nextMap.size > 20000) nextMap.clear();
+        if (nextMap.size > 5000) nextMap.clear();
         prefetch(segTargets.slice(0, 2), ref);
       }
-      if (playlistCache.size > 24) playlistCache.clear();
-      playlistCache.set(target, { text, exp: Date.now() + PLAYLIST_TTL });
+      if (text.length < 2 * 1024 * 1024) {
+        if (playlistCache.size > 12) playlistCache.clear();
+        playlistCache.set(target, { text, exp: Date.now() + PLAYLIST_TTL });
+      }
       out.set('content-type', 'application/vnd.apple.mpegurl');
       out.delete('content-length');
       out.delete('content-range');
