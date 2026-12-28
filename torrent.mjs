@@ -3,6 +3,9 @@
 // normal peer TCP egress, so the relay joins the swarm and serves
 // HTTP Range reads of the video file to the MSE player.
 import WebTorrent from 'webtorrent';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -27,7 +30,7 @@ let client = null;
 const torrents = new Map(); // hash -> {torrent, file, last}
 
 function getClient() {
-  if (!client) client = new WebTorrent({ maxConns: 60 });
+  if (!client) client = new WebTorrent({ maxConns: 30 });
   return client;
 }
 
@@ -61,6 +64,7 @@ async function torrentPeers(hash) {
 
 async function getTorrent(hash, dn) {
   const hit = torrents.get(hash);
+  if (!hit && torrents.size >= 2) throw new Error('torrent busy, retry');
   // Concurrent range requests (MSE parallelism) must share one join;
   // returning the half-built entry crashed on entry.file.length.
   if (hit) { hit.last = Date.now(); return hit.promise; }
@@ -137,10 +141,15 @@ export async function handleTorrentStatus(req, res, url) {
 setInterval(() => {
   const now = Date.now();
   for (const [hash, e] of torrents) {
-    if (now - e.last > 180000) {
+    if (now - e.last > 120000) {
       torrents.delete(hash);
       try { e.torrent.destroy(); } catch (_) {}
     }
+  }
+  // /tmp guard: piece store grew past 2GB before. When no torrent is
+  // live, clear the store so disk/RAM pressure cannot accumulate.
+  if (torrents.size === 0) {
+    try { fs.rmSync(path.join(os.tmpdir(), 'webtorrent'), { recursive: true, force: true }); } catch (_) {}
   }
 }, 60000).unref?.();
 
@@ -185,7 +194,13 @@ export async function handleTorrent(req, res, url) {
   });
   if (req.method === 'HEAD') return res.end();
   const stream = file.createReadStream({ start, end });
-  req.on('close', () => { try { stream.destroy(); } catch (_) {} });
-  stream.on('error', () => { try { res.end(); } catch (_) {} });
-  stream.pipe(res);
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; entry.last = Date.now(); resolve(); } };
+    req.on('close', () => { try { stream.destroy(); } catch (_) {} finish(); });
+    stream.on('error', () => { try { res.end(); } catch (_) {} finish(); });
+    res.on('finish', finish);
+    res.on('close', finish);
+    stream.pipe(res);
+  });
 }
