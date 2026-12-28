@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 const searchGates={dramachi:{a:0,q:[]},torrent:{a:0,q:[]}};
 const searchCache = new Map();
 async function withSearchGate(fn,kind='torrent') { const g=searchGates[kind]||searchGates.torrent;
-  if (g.a >= 3) await new Promise(r => g.q.push(r));
+  if (g.a >= 2) { if (g.q.length >= 6) return []; await new Promise(r => g.q.push(r)); }
   g.a++;
   try { return await fn(); } finally { g.a--; const next = g.q.shift(); if (next) next(); }
 }
@@ -1543,7 +1543,7 @@ export async function onRequest(context) {
       hit = { at: Date.now(), p: withSearchGate(fn, kind).catch(() => []) };
       searchCache.set(key, hit);
       hit.p.then(v => { if (!v || !v.length) searchCache.delete(key); });
-      if (searchCache.size > 500) searchCache.delete(searchCache.keys().next().value);
+      if (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value);
     }
     return hit.p;
   };
@@ -1826,7 +1826,7 @@ export default extractionDefault;
 export async function extractionHandler(req, res) {
   const u = new URL(req.url, 'https://spytube.in');
   const json = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
-  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 6, extraction: true });
+  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 7, extraction: true });
   if (u.pathname === '/api/resolve') {
     const landing = u.searchParams.get('url') || '';
     if (!landing) return json(400, { error: 'missing url' });
