@@ -5,7 +5,7 @@
 import http from 'node:http';
 import { handleRelay } from './handler.mjs';
 import { handleTorrent, handleTorrentStatus } from './torrent.mjs';
-import { extractionHandler } from './extraction.mjs';
+import { extractionHandler, extractionMetrics } from './extraction.mjs';
 const port = Number(process.env.PORT || 8787);
 
 // Semaphore with bounded queue + wait timeout. Returns a release
@@ -24,7 +24,7 @@ function makeGate(maxActive, maxQueue, waitMs) {
       else active--;
     };
   }
-  return function acquire() {
+  const acquire = function () {
     if (active < maxActive) { active++; return Promise.resolve(makeRelease()); }
     if (queue.length >= maxQueue) return Promise.resolve(null);
     return new Promise((resolve) => {
@@ -38,6 +38,8 @@ function makeGate(maxActive, maxQueue, waitMs) {
       queue.push(entry);
     });
   };
+  acquire.stats = () => ({ active, queued: queue.length, maxActive, maxQueue });
+  return acquire;
 }
 // Extraction gate lives in extraction.mjs: only a cache-miss leader
 // takes a slot, identical in-flight requests and cache hits bypass it.
@@ -48,7 +50,7 @@ const playGate = makeGate(12, 32, 30000);
 // Torrent range streams hold swarm pieces: 2 at a time.
 const torrentGate = makeGate(2, 8, 30000);
 
-const RSS_LIMIT = 430 * 1024 * 1024;
+const RSS_LIMIT = 460 * 1024 * 1024;
 function rss() { return process.memoryUsage().rss; }
 // Periodic guard: shed caches via GC hint when exposed, log pressure.
 setInterval(() => {
@@ -83,6 +85,13 @@ http.createServer(async (req, res) => {
     else if (!isHealth && !isExtract && u.pathname !== '/torrent-status') {
       release = await playGate(); if (!release) return busy(res);
     }
+    if (isHealth) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({
+        ok: true, relay: 'spytube-external', v: 9, extraction: true,
+        metrics: { ...extractionMetrics(), play: playGate.stats(), torrent: torrentGate.stats() },
+      }));
+    }
     if (isTorrent) return await handleTorrent(req, res, u);
     if (u.pathname === '/torrent-status') return await handleTorrentStatus(req, res, u);
     if (isExtract || isHealth) return await extractionHandler(req, res);
@@ -114,4 +123,4 @@ http.createServer(async (req, res) => {
   } finally {
     if (release) release();
   }
-}).listen(port, () => console.log('spytube relay v8 memory-bounded dedupe+cache extraction+external on', port));
+}).listen(port, () => console.log('spytube relay v9 stale-while-revalidate extraction+external on', port));
