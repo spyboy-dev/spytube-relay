@@ -4,9 +4,12 @@ import crypto from 'node:crypto';
 const searchGates={dramachi:{a:0,q:[]},torrent:{a:0,q:[]}};
 const searchCache = new Map();
 async function withSearchGate(fn,kind='torrent') { const g=searchGates[kind]||searchGates.torrent;
-  if (g.a >= 2) { if (g.q.length >= 6) return []; await new Promise(r => g.q.push(r)); }
-  g.a++;
-  try { return await fn(); } finally { g.a--; const next = g.q.shift(); if (next) next(); }
+  if (g.a >= 2) { if (g.q.length >= 12) return []; await new Promise(r => g.q.push(r)); }
+  else g.a++;
+  // Slot handoff: when a waiter is woken it inherits the slot, so the
+  // count only drops when nobody is queued. Decrement-then-wake let a
+  // new arrival and the waiter both claim the same slot.
+  try { return await fn(); } finally { const next = g.q.shift(); if (next) next(); else g.a--; }
 }
 async function httpsGetJson(u, headers = {}, timeoutMs = 12000) {
   try {
@@ -1449,7 +1452,139 @@ function sourceRank(s) {
   return rank;
 }
 
+// ---- In-flight dedupe + short result cache -------------------------------
+// v7 gated every extraction request at the relay door: a burst on one
+// title ate all slots and the rest got 503 relay busy. Now identical
+// requests share one leader job, recent answers serve from a bounded
+// cache, and only a cache-miss leader takes a gate slot or faces the
+// RSS guard. Streams and downloads share the underlying source list,
+// so the key ignores the pathname.
+const resultCache = new Map(); // key -> {at, ttl, status, payload}
+let resultCacheBytes = 0;
+const inflight = new Map(); // key -> Promise<{status, payload}>
+const CACHE_MAX_ENTRIES = 32;
+const CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const CACHE_MAX_ENTRY = 1536 * 1024;
+const RSS_LIMIT = 430 * 1024 * 1024;
+
+function makeGate(maxActive, maxQueue, waitMs) {
+  let active = 0;
+  const queue = [];
+  function makeRelease() {
+    let done = false;
+    return function release() {
+      if (done) return;
+      done = true;
+      const next = queue.shift();
+      if (next) { clearTimeout(next.timer); next.resolve(makeRelease()); }
+      else active--;
+    };
+  }
+  return function acquire() {
+    if (active < maxActive) { active++; return Promise.resolve(makeRelease()); }
+    if (queue.length >= maxQueue) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const entry = { resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        const i = queue.indexOf(entry);
+        if (i >= 0) queue.splice(i, 1);
+        resolve(null);
+      }, waitMs);
+      entry.timer.unref?.();
+      queue.push(entry);
+    });
+  };
+}
+// 3 leaders at a time, 20 queued up to 60s: a normal burst waits its
+// turn instead of 503ing, memory stays bounded by the leader count.
+const extractGate = makeGate(3, 20, 60000);
+const resolveGate = makeGate(4, 12, 30000);
+
+function cacheGet(key) {
+  const hit = resultCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > hit.ttl) {
+    resultCache.delete(key);
+    resultCacheBytes -= hit.payload.length;
+    return null;
+  }
+  resultCache.delete(key); // LRU refresh
+  resultCache.set(key, hit);
+  return hit;
+}
+function cachePut(key, status, payload) {
+  if (status !== 200 || payload.length > CACHE_MAX_ENTRY) return;
+  let partial = false;
+  try { partial = !!JSON.parse(payload).partial; } catch (_) { return; }
+  const old = resultCache.get(key);
+  if (old) { resultCache.delete(key); resultCacheBytes -= old.payload.length; }
+  // Partial lists are missing late providers: keep them only long
+  // enough to absorb a burst, full lists get the longer TTL.
+  resultCache.set(key, { at: Date.now(), ttl: partial ? 45000 : 90000, status, payload });
+  resultCacheBytes += payload.length;
+  while (resultCache.size > CACHE_MAX_ENTRIES || resultCacheBytes > CACHE_MAX_BYTES) {
+    const k = resultCache.keys().next().value;
+    resultCacheBytes -= resultCache.get(k).payload.length;
+    resultCache.delete(k);
+  }
+}
+const busyResult = () => ({ status: 503, payload: JSON.stringify({ error: 'relay busy, retry' }) });
+
+// leaderFn returns {status, payload}. Waiters and cache hits never
+// touch the gate; only the leader does, under the RSS guard.
+async function withDedupeCache(key, leaderFn) {
+  const hit = cacheGet(key);
+  if (hit) return { status: hit.status, payload: hit.payload, cache: 'HIT' };
+  let job = inflight.get(key);
+  if (!job) {
+    job = (async () => {
+      if (typeof process !== 'undefined' && process.memoryUsage &&
+          process.memoryUsage().rss > RSS_LIMIT) {
+        try { global.gc && global.gc(); } catch (_) {}
+        if (process.memoryUsage().rss > RSS_LIMIT) return busyResult();
+      }
+      const release = await extractGate();
+      if (!release) return busyResult();
+      try {
+        const out = await leaderFn();
+        cachePut(key, out.status, out.payload);
+        return out;
+      } finally { release(); }
+    })();
+    inflight.set(key, job);
+    job.then(() => inflight.delete(key), () => inflight.delete(key));
+  }
+  const out = await job;
+  return { ...out, cache: 'SHARED' };
+}
+export const __test = { makeGate, withDedupeCache, resultCache, inflight };
+
 export async function onRequest(context) {
+  const { request } = context;
+  const url = new URL(request.url);
+  const tmdbId = url.searchParams.get('tmdbId');
+  if (request.method !== 'GET' || !tmdbId) return onRequestInner(context);
+  const params = [...url.searchParams.entries()]
+    .filter(([k]) => !['_', 'cb', 't'].includes(k))
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const key = params.map(([k, v]) => k + '=' + v).join('&');
+  const out = await withDedupeCache(key, async () => {
+    const res = await onRequestInner(context);
+    return { status: res.status, payload: await res.text() };
+  });
+  return new Response(out.payload, {
+    status: out.status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      'X-SPYTube-Cache': out.cache,
+      ...(out.status === 503 ? { 'Retry-After': '5' } : {}),
+    },
+  });
+}
+
+async function onRequestInner(context) {
   const { request } = context;
   const url = new URL(request.url);
 
@@ -1826,12 +1961,16 @@ export default extractionDefault;
 export async function extractionHandler(req, res) {
   const u = new URL(req.url, 'https://spytube.in');
   const json = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
-  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 7, extraction: true });
+  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 8, extraction: true });
   if (u.pathname === '/api/resolve') {
     const landing = u.searchParams.get('url') || '';
     if (!landing) return json(400, { error: 'missing url' });
-    const directUrl = await resolveLandingUrl(landing, u.searchParams.get('ref') || '');
-    return directUrl ? json(200, { directUrl }) : json(502, { error: 'resolve failed' });
+    const release = await resolveGate();
+    if (!release) { res.setHeader('Retry-After', '5'); return json(503, { error: 'relay busy, retry' }); }
+    try {
+      const directUrl = await resolveLandingUrl(landing, u.searchParams.get('ref') || '');
+      return directUrl ? json(200, { directUrl }) : json(502, { error: 'resolve failed' });
+    } finally { release(); }
   }
   const proto = req.headers['x-forwarded-proto'] || 'https';
   const request = new Request(`${proto}://${req.headers.host || 'spytube.in'}${req.url}`, { method: req.method, headers: req.headers });
