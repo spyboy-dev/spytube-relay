@@ -9,12 +9,23 @@ import { extractionHandler } from './extraction.mjs';
 const port = Number(process.env.PORT || 8787);
 
 // Semaphore with bounded queue + wait timeout. Returns a release
-// function, or null when saturated (caller answers 503).
+// function, or null when saturated (caller answers 503). Each holder
+// gets its own release closure; a double release cannot steal a slot.
 function makeGate(maxActive, maxQueue, waitMs) {
   let active = 0;
   const queue = [];
+  function makeRelease() {
+    let done = false;
+    return function release() {
+      if (done) return;
+      done = true;
+      const next = queue.shift();
+      if (next) { clearTimeout(next.timer); next.resolve(makeRelease()); }
+      else active--;
+    };
+  }
   return function acquire() {
-    if (active < maxActive) { active++; return Promise.resolve(release); }
+    if (active < maxActive) { active++; return Promise.resolve(makeRelease()); }
     if (queue.length >= maxQueue) return Promise.resolve(null);
     return new Promise((resolve) => {
       const entry = { resolve, timer: null };
@@ -26,19 +37,16 @@ function makeGate(maxActive, maxQueue, waitMs) {
       entry.timer.unref?.();
       queue.push(entry);
     });
-    function release() {
-      const next = queue.shift();
-      if (next) { clearTimeout(next.timer); next.resolve(release); }
-      else active--;
-    }
   };
 }
-// Extraction fans out to many scrapers per title: 2 at a time.
-const extractGate = makeGate(2, 6, 30000);
-// Playback proxy streams segments/files: more parallel, still capped.
-const playGate = makeGate(6, 12, 20000);
+// Extraction gate lives in extraction.mjs: only a cache-miss leader
+// takes a slot, identical in-flight requests and cache hits bypass it.
+// Playback proxy streams segments/files in small chunks: a player plus
+// prefetch needs real parallelism, and rejecting a segment breaks a
+// stream already playing. 12 active, deep queue, still capped.
+const playGate = makeGate(12, 32, 30000);
 // Torrent range streams hold swarm pieces: 2 at a time.
-const torrentGate = makeGate(2, 4, 20000);
+const torrentGate = makeGate(2, 8, 30000);
 
 const RSS_LIMIT = 430 * 1024 * 1024;
 function rss() { return process.memoryUsage().rss; }
@@ -65,11 +73,14 @@ http.createServer(async (req, res) => {
     const isHealth = u.pathname === '/health';
     const isExtract = ['/api/streams', '/api/downloads', '/api/resolve'].includes(u.pathname);
     const isTorrent = u.pathname === '/torrent';
-    // RSS guard: reject new heavy work before the OOM killer does.
-    if (!isHealth && rss() > RSS_LIMIT) return busy(res);
-    if (isExtract) { release = await extractGate(); if (!release) return busy(res); }
-    else if (isTorrent) { release = await torrentGate(); if (!release) return busy(res); }
-    else if (!isHealth && u.pathname !== '/torrent-status') {
+    // RSS guard: reject new torrent work before the OOM killer does.
+    // Extraction guards itself at the cache-miss leader only, so cache
+    // hits and deduped waiters still answer under pressure. Playback
+    // is never RSS-rejected: segment streaming is chunk-bounded and
+    // a 503 mid-stream kills a viewer who is already watching.
+    if (isTorrent && rss() > RSS_LIMIT) return busy(res);
+    if (isTorrent) { release = await torrentGate(); if (!release) return busy(res); }
+    else if (!isHealth && !isExtract && u.pathname !== '/torrent-status') {
       release = await playGate(); if (!release) return busy(res);
     }
     if (isTorrent) return await handleTorrent(req, res, u);
@@ -103,4 +114,4 @@ http.createServer(async (req, res) => {
   } finally {
     if (release) release();
   }
-}).listen(port, () => console.log('spytube relay v7 memory-bounded extraction+external on', port));
+}).listen(port, () => console.log('spytube relay v8 memory-bounded dedupe+cache extraction+external on', port));
