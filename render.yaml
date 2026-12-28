@@ -4,5 +4,5 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: node relay.mjs
+    startCommand: node --max-old-space-size=384 --expose-gc relay.mjs
     healthCheckPath: /health
