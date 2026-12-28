@@ -832,8 +832,16 @@ async function nxAllSources(tmdbId, isTv, season, episode, wantFull = false) {
     .sort((a, b) => (a.position || 0) - (b.position || 0))
     .map((s) => s.scraper || String(s.id))
     .slice(0, 16);
+  // Cap provider fan-out per leader: 16 parallel fetches x 4 leaders
+  // was 64 concurrent upstream bodies on a 512MB instance.
+  let nxActive = 0; const nxQueue = [];
+  const nxRun = async (p) => {
+    if (nxActive >= 8) await new Promise((r) => nxQueue.push(r)); else nxActive++;
+    try { return await nxSealed('/api/sources', { ex_lang: true, provider: p, ...base }); }
+    finally { const n = nxQueue.shift(); if (n) n(); else nxActive--; }
+  };
   const tracked = providers.map((p) => {
-    const pr = nxSealed('/api/sources', { ex_lang: true, provider: p, ...base }).catch(() => null);
+    const pr = nxRun(p).catch(() => null);
     pr.then((v) => { pr.__done = 1; pr.__v = v; });
     return pr;
   });
@@ -1459,16 +1467,40 @@ function sourceRank(s) {
 // cache, and only a cache-miss leader takes a gate slot or faces the
 // RSS guard. Streams and downloads share the underlying source list,
 // so the key ignores the pathname.
-const resultCache = new Map(); // key -> {at, ttl, status, payload}
+const resultCache = new Map(); // key -> {at, ttl, staleUntil, status, payload}
 let resultCacheBytes = 0;
 const inflight = new Map(); // key -> Promise<{status, payload}>
 const CACHE_MAX_ENTRIES = 32;
 const CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const CACHE_MAX_ENTRY = 1536 * 1024;
-const RSS_LIMIT = 430 * 1024 * 1024;
+const STALE_TTL_MS = 10 * 60 * 1000;
+// v8 rejected leaders instantly above 430MB RSS, before any queueing:
+// a memory spike turned straight into user-facing 503s. Only reject
+// above 460MB after GC and a wait; below that, queue normally.
+const RSS_LIMIT = 460 * 1024 * 1024;
+let rssOverride = null; // test hook only
+function currentRss() {
+  if (rssOverride != null) return rssOverride;
+  return (typeof process !== 'undefined' && process.memoryUsage) ? process.memoryUsage().rss : 0;
+}
+async function waitRssOk(maxWaitMs = 20000) {
+  const deadline = Date.now() + maxWaitMs;
+  let lastGc = 0;
+  while (currentRss() > RSS_LIMIT) {
+    if (Date.now() - lastGc > 5000) {
+      lastGc = Date.now();
+      try { global.gc && global.gc(); } catch (_) {}
+      if (currentRss() <= RSS_LIMIT) break;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return true;
+}
 
 function makeGate(maxActive, maxQueue, waitMs) {
   let active = 0;
+  let rejected = 0;
   const queue = [];
   function makeRelease() {
     let done = false;
@@ -1480,84 +1512,130 @@ function makeGate(maxActive, maxQueue, waitMs) {
       else active--;
     };
   }
-  return function acquire() {
+  const acquire = function () {
     if (active < maxActive) { active++; return Promise.resolve(makeRelease()); }
-    if (queue.length >= maxQueue) return Promise.resolve(null);
+    if (queue.length >= maxQueue) { rejected++; return Promise.resolve(null); }
     return new Promise((resolve) => {
       const entry = { resolve, timer: null };
       entry.timer = setTimeout(() => {
         const i = queue.indexOf(entry);
         if (i >= 0) queue.splice(i, 1);
+        rejected++;
         resolve(null);
       }, waitMs);
       entry.timer.unref?.();
       queue.push(entry);
     });
   };
+  acquire.stats = () => ({ active, queued: queue.length, maxActive, maxQueue, rejected });
+  return acquire;
 }
-// 3 leaders at a time, 20 queued up to 60s: a normal burst waits its
-// turn instead of 503ing, memory stays bounded by the leader count.
-const extractGate = makeGate(3, 20, 60000);
-const resolveGate = makeGate(4, 12, 30000);
+// 4 leaders, 40 queued, wait up to 85s (edge worker timeout is 90s):
+// a burst queues instead of 503ing; stale cache (below) answers known
+// titles instantly, so the queue only holds genuinely new titles.
+const extractGate = makeGate(4, 40, 85000);
+const resolveGate = makeGate(6, 24, 60000);
 
-function cacheGet(key) {
+function cacheDrop(key) {
+  const hit = resultCache.get(key);
+  if (hit) { resultCache.delete(key); resultCacheBytes -= hit.payload.length; }
+}
+function cacheGet(key) { // fresh only
   const hit = resultCache.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.at > hit.ttl) {
-    resultCache.delete(key);
-    resultCacheBytes -= hit.payload.length;
-    return null;
-  }
+  const age = Date.now() - hit.at;
+  if (age > hit.staleUntil - hit.at) { cacheDrop(key); return null; }
+  if (age > hit.ttl) return null; // stale: kept for stale-while-revalidate
   resultCache.delete(key); // LRU refresh
   resultCache.set(key, hit);
+  return hit;
+}
+function cacheGetStale(key) { // any entry inside the 10min stale window
+  const hit = resultCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.staleUntil) { cacheDrop(key); return null; }
   return hit;
 }
 function cachePut(key, status, payload) {
   if (status !== 200 || payload.length > CACHE_MAX_ENTRY) return;
   let partial = false;
   try { partial = !!JSON.parse(payload).partial; } catch (_) { return; }
-  const old = resultCache.get(key);
-  if (old) { resultCache.delete(key); resultCacheBytes -= old.payload.length; }
-  // Partial lists are missing late providers: keep them only long
-  // enough to absorb a burst, full lists get the longer TTL.
-  resultCache.set(key, { at: Date.now(), ttl: partial ? 45000 : 90000, status, payload });
+  cacheDrop(key);
+  const now = Date.now();
+  // Partial lists are missing late providers: fresh only long enough
+  // to absorb a burst. Both stay servable stale for 10 minutes so an
+  // overload answers with the last good list, never a 503.
+  resultCache.set(key, {
+    at: now, ttl: partial ? 45000 : 90000,
+    staleUntil: now + STALE_TTL_MS, status, payload,
+  });
   resultCacheBytes += payload.length;
   while (resultCache.size > CACHE_MAX_ENTRIES || resultCacheBytes > CACHE_MAX_BYTES) {
-    const k = resultCache.keys().next().value;
-    resultCacheBytes -= resultCache.get(k).payload.length;
-    resultCache.delete(k);
+    cacheDrop(resultCache.keys().next().value);
   }
 }
 const busyResult = () => ({ status: 503, payload: JSON.stringify({ error: 'relay busy, retry' }) });
 
-// leaderFn returns {status, payload}. Waiters and cache hits never
-// touch the gate; only the leader does, under the RSS guard.
+function startLeader(key, leaderFn) {
+  let job = inflight.get(key);
+  if (job) return job;
+  job = (async () => {
+    const release = await extractGate();
+    if (!release) return busyResult();
+    try {
+      if (!(await waitRssOk())) return busyResult();
+      const out = await leaderFn();
+      cachePut(key, out.status, out.payload);
+      return out;
+    } finally { release(); }
+  })();
+  inflight.set(key, job);
+  job.then(() => inflight.delete(key), () => inflight.delete(key));
+  return job;
+}
+
+// leaderFn returns {status, payload}. Fresh hit: instant. Stale hit:
+// answer stale instantly and refresh in the background (single-flight).
+// No cache: deduped leader queues on the gate. A 503 only reaches the
+// user when there is no stale entry at all and the gate/RSS wait fails.
 async function withDedupeCache(key, leaderFn) {
   const hit = cacheGet(key);
   if (hit) return { status: hit.status, payload: hit.payload, cache: 'HIT' };
-  let job = inflight.get(key);
-  if (!job) {
-    job = (async () => {
-      if (typeof process !== 'undefined' && process.memoryUsage &&
-          process.memoryUsage().rss > RSS_LIMIT) {
-        try { global.gc && global.gc(); } catch (_) {}
-        if (process.memoryUsage().rss > RSS_LIMIT) return busyResult();
-      }
-      const release = await extractGate();
-      if (!release) return busyResult();
-      try {
-        const out = await leaderFn();
-        cachePut(key, out.status, out.payload);
-        return out;
-      } finally { release(); }
-    })();
-    inflight.set(key, job);
-    job.then(() => inflight.delete(key), () => inflight.delete(key));
+  const stale = cacheGetStale(key);
+  if (stale) {
+    startLeader(key, leaderFn); // background refresh, result lands in cache
+    return { status: stale.status, payload: stale.payload, cache: 'STALE' };
   }
-  const out = await job;
+  const out = await startLeader(key, leaderFn);
+  if (out.status === 503) {
+    const late = cacheGetStale(key); // a refresh may have landed meanwhile
+    if (late) return { status: late.status, payload: late.payload, cache: 'STALE' };
+  }
   return { ...out, cache: 'SHARED' };
 }
-export const __test = { makeGate, withDedupeCache, resultCache, inflight };
+export function extractionMetrics() {
+  const now = Date.now();
+  let stale = 0;
+  for (const v of resultCache.values()) if (now - v.at > v.ttl) stale++;
+  return {
+    extract: extractGate.stats(),
+    resolve: resolveGate.stats(),
+    search: {
+      dramachi: { active: searchGates.dramachi.a, queued: searchGates.dramachi.q.length },
+      torrent: { active: searchGates.torrent.a, queued: searchGates.torrent.q.length },
+    },
+    cache: { entries: resultCache.size, stale, bytes: resultCacheBytes, inflight: inflight.size },
+    rssMB: Math.round(currentRss() / 1048576),
+    heapMB: (typeof process !== 'undefined' && process.memoryUsage)
+      ? Math.round(process.memoryUsage().heapUsed / 1048576) : 0,
+  };
+}
+export const __test = {
+  makeGate, withDedupeCache, resultCache, inflight, cachePut, cacheGetStale,
+  extractGate, waitRssOk,
+  setRss: (v) => { rssOverride = v; },
+  reset: () => { resultCache.clear(); resultCacheBytes = 0; inflight.clear(); rssOverride = null; },
+};
 
 export async function onRequest(context) {
   const { request } = context;
@@ -1961,7 +2039,7 @@ export default extractionDefault;
 export async function extractionHandler(req, res) {
   const u = new URL(req.url, 'https://spytube.in');
   const json = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
-  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 8, extraction: true });
+  if (u.pathname === '/health') return json(200, { ok: true, relay: 'spytube-external', v: 9, extraction: true, metrics: extractionMetrics() });
   if (u.pathname === '/api/resolve') {
     const landing = u.searchParams.get('url') || '';
     if (!landing) return json(400, { error: 'missing url' });
