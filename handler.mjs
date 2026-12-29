@@ -327,10 +327,10 @@ function mbCanon(url,kid,reqId,ts){
   let c=0;for(const x of parts){o.set(x,c);c+=x.length;}
   return o;
 }
-const MB_FINGERPRINT=()=>mbB64u(new TextEncoder().encode(JSON.stringify({
+const MB_FINGERPRINT=(pageUrl)=>mbB64u(new TextEncoder().encode(JSON.stringify({
   v:1,
   d:{c:['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',true],g:['Google Inc. (NVIDIA)','ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)'],h:8,m:8,s:[1920,1080],t:'Asia/Kolkata',l:['en-IN','en'],a:{b:[['Chromium','148'],['Google Chrome','148'],['Not.A/Brand','99']],m:false,p:'Windows',a:'x86',t:'64',o:'',pv:'15.0.0'},p:'Win32',w:false},
-  url:'https://moviebox.ph/spa/videoPlayPage/movies/x',pId:'',
+  url:pageUrl,pId:'',
 })));
 async function mbPlayV2(sub,season,episode){
   const sess=await mbPlaySessionGet();
@@ -342,7 +342,7 @@ async function mbPlayV2(sub,season,episode){
   const ts=String(Math.floor(Date.now()/1000));
   const sig=mbB64u(await crypto.subtle.sign('HMAC',sess.signKey,mbCanon(url,sess.kid,reqId,ts)));
   const referer=`https://moviebox.ph/spa/videoPlayPage/movies/${sub.detailPath}?id=${sub.id}&type=/movie/detail&detailSe=${season}&detailEp=${episode}&lang=en`;
-  const res=await fetch(url,{headers:{...mbHeaders(referer,token),'X-Play-Key-Id':sess.kid,'X-Play-Request-Id':reqId,'X-Play-Sign-Version':'1','X-Play-Timestamp':ts,'X-Play-Signature':sig,'X-Play-Fingerprint':MB_FINGERPRINT()},signal:AbortSignal.timeout(12000)});
+  const res=await fetch(url,{headers:{...mbHeaders(referer,token),'X-Play-Key-Id':sess.kid,'X-Play-Request-Id':reqId,'X-Play-Sign-Version':'1','X-Play-Timestamp':ts,'X-Play-Signature':sig,'X-Play-Fingerprint':MB_FINGERPRINT(referer)},signal:AbortSignal.timeout(12000)});
   const j=await res.json().catch(()=>null);
   if(!j||j.code!==0||!j.data||!j.data.ciphertext){mbPlaySession=null;return null;}
   const pt=await crypto.subtle.decrypt(
