@@ -1,0 +1,7 @@
+{
+  "rewrites": [
+    { "source": "/health", "destination": "/api/moviebox?health=1" },
+    { "source": "/moviebox", "destination": "/api/moviebox" }
+  ],
+  "functions": { "api/moviebox.js": { "maxDuration": 30 } }
+}
